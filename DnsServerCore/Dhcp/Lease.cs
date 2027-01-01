@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2020  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -38,7 +38,9 @@ namespace DnsServerCore.Dhcp
     {
         #region variables
 
-        readonly LeaseType _type;
+        static readonly char[] _hyphenColonSeparator = new char[] { '-', ':' };
+
+        LeaseType _type;
         readonly ClientIdentifierOption _clientIdentifier;
         string _hostName;
         readonly byte[] _hardwareAddress;
@@ -83,22 +85,22 @@ namespace DnsServerCore.Dhcp
                     _clientIdentifier = DhcpOption.Parse(bR.BaseStream) as ClientIdentifierOption;
                     _clientIdentifier.ParseOptionValue();
 
-                    _hostName = bR.ReadShortString();
+                    _hostName = bR.BaseStream.ReadShortString();
                     if (string.IsNullOrWhiteSpace(_hostName))
                         _hostName = null;
 
                     _hardwareAddress = bR.ReadBuffer();
-                    _address = IPAddressExtension.Parse(bR);
+                    _address = IPAddressExtensions.ReadFrom(bR);
 
                     if (version >= 2)
                     {
-                        _comments = bR.ReadShortString();
+                        _comments = bR.BaseStream.ReadShortString();
                         if (string.IsNullOrWhiteSpace(_comments))
                             _comments = null;
                     }
 
-                    _leaseObtained = bR.ReadDate();
-                    _leaseExpires = bR.ReadDate();
+                    _leaseObtained = bR.BaseStream.ReadDateTime();
+                    _leaseExpires = bR.BaseStream.ReadDateTime();
                     break;
 
                 default:
@@ -108,17 +110,27 @@ namespace DnsServerCore.Dhcp
 
         #endregion
 
-        #region private
+        #region internal
 
-        private static byte[] ParseHardwareAddress(string hardwareAddress)
+        internal static byte[] ParseHardwareAddress(string hardwareAddress)
         {
-            string[] parts = hardwareAddress.Split(new char[] { '-', ':' });
+            string[] parts = hardwareAddress.Split(_hyphenColonSeparator);
             byte[] address = new byte[parts.Length];
 
             for (int i = 0; i < parts.Length; i++)
                 address[i] = byte.Parse(parts[i], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
 
             return address;
+        }
+
+        internal void ConvertToReserved()
+        {
+            _type = LeaseType.Reserved;
+        }
+
+        internal void ConvertToDynamic()
+        {
+            _type = LeaseType.Dynamic;
         }
 
         internal void SetHostName(string hostName)
@@ -145,7 +157,7 @@ namespace DnsServerCore.Dhcp
             if (string.IsNullOrWhiteSpace(_hostName))
                 bW.Write((byte)0);
             else
-                bW.WriteShortString(_hostName);
+                bW.BaseStream.WriteShortString(_hostName);
 
             bW.WriteBuffer(_hardwareAddress);
             _address.WriteTo(bW);
@@ -153,13 +165,13 @@ namespace DnsServerCore.Dhcp
             if (string.IsNullOrWhiteSpace(_comments))
                 bW.Write((byte)0);
             else
-                bW.WriteShortString(_comments);
+                bW.BaseStream.WriteShortString(_comments);
 
-            bW.Write(_leaseObtained);
-            bW.Write(_leaseExpires);
+            bW.BaseStream.WriteDateTime(_leaseObtained);
+            bW.BaseStream.WriteDateTime(_leaseExpires);
         }
 
-        public string GetClientFullIdentifier()
+        public string GetClientInfo()
         {
             string hardwareAddress = BitConverter.ToString(_hardwareAddress);
 

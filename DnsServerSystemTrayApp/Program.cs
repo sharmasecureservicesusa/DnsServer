@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2019  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -18,7 +18,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 using System;
-using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -34,9 +33,20 @@ namespace DnsServerSystemTrayApp
 
         const string MUTEX_NAME = "TechnitiumDnsServerSystemTrayApp";
 
-        static readonly string _appPath = Assembly.GetEntryAssembly().Location;
-        static readonly bool _isAdmin = (new WindowsPrincipal(WindowsIdentity.GetCurrent())).IsInRole(WindowsBuiltInRole.Administrator);
-        static Mutex _app;
+        public static readonly string APP_PATH = Assembly.GetEntryAssembly()!.Location;
+
+        static readonly bool _isAdmin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+        static Mutex _app = null!;
+
+        #endregion
+
+        #region constructor
+
+        static Program()
+        {
+            if (APP_PATH.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                APP_PATH = APP_PATH.Substring(0, APP_PATH.Length - 4) + ".exe";
+        }
 
         #endregion
 
@@ -52,17 +62,31 @@ namespace DnsServerSystemTrayApp
 
             _app = new Mutex(true, MUTEX_NAME, out bool createdNewMutex);
 
+            bool exitApp = false;
+
             if (!createdNewMutex)
             {
-                MessageBox.Show("Technitium DNS Server system tray app is already running.", "Already Running!", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
+                if (args.Length == 0)
+                {
+                    MessageBox.Show("Technitium DNS Server system tray app is already running.", "Already Running!", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                else
+                {
+                    exitApp = true;
+                }
             }
 
             #endregion
 
-            string configFile = Path.Combine(Path.GetDirectoryName(_appPath), "SystemTrayApp.config");
+            string configFile = Path.Combine(Path.GetDirectoryName(APP_PATH)!, "SystemTrayApp.config");
 
-            Application.Run(new MainApplicationContext(configFile, args));
+            MainApplicationContext mainApp = new MainApplicationContext(configFile, args, ref exitApp);
+
+            if (exitApp)
+                mainApp.Dispose();
+            else
+                Application.Run(mainApp);
         }
 
         public static void RunAsAdmin(string args)
@@ -70,7 +94,7 @@ namespace DnsServerSystemTrayApp
             if (_isAdmin)
                 throw new Exception("App is already running as admin.");
 
-            ProcessStartInfo processInfo = new ProcessStartInfo(_appPath, args);
+            ProcessStartInfo processInfo = new ProcessStartInfo(APP_PATH, args);
 
             processInfo.UseShellExecute = true;
             processInfo.Verb = "runas";
@@ -82,15 +106,13 @@ namespace DnsServerSystemTrayApp
                 Application.Exit();
                 return;
             }
-            catch (Win32Exception)
-            { }
             catch (Exception ex)
             {
                 MessageBox.Show("Error! " + ex.Message, "Error!", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
 
             //user cancels UAC or exception occurred
-            _app = new Mutex(true, MUTEX_NAME, out bool createdNewMutex);
+            _app = new Mutex(true, MUTEX_NAME, out _);
         }
 
         #endregion

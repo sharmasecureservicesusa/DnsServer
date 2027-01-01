@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2020  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -20,58 +20,96 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 using DnsServerCore;
 using System;
 using System.Threading;
+using System.Threading.Tasks;
+using System.Runtime.InteropServices;
 
 namespace DnsServerApp
 {
     class Program
     {
-        static void Main(string[] args)
+        static async Task Main(string[] args)
         {
-            string configFolder = null;
+            bool throwIfBindFails = false;
+            bool isPortableApp = false; //true if logs folder should be inside the config folder else will use OS specific log folder path
+            string? configFolder = null;
 
-            if (args.Length == 1)
-                configFolder = args[0];
+            foreach (string arg in args)
+            {
+                switch (arg)
+                {
+                    case "--icu-test":
+                        _ = System.Globalization.CultureInfo.CurrentCulture;
+                        return;
 
-            EventWaitHandle waitHandle = new ManualResetEvent(false);
-            EventWaitHandle exitHandle = new ManualResetEvent(false);
-            WebService service = null;
+                    case "--stop-if-bind-fails":
+                        throwIfBindFails = true;
+                        break;
+
+                    case "--portable-app":
+                        isPortableApp = true;
+                        break;
+
+                    default:
+                        configFolder = arg;
+                        break;
+                }
+            }
+
+            ManualResetEvent waitHandle = new ManualResetEvent(false);
+            ManualResetEvent exitHandle = new ManualResetEvent(false);
+            DnsWebService? service = null;
+            PosixSignalRegistration? psr = null;
 
             try
             {
+                if (!isPortableApp)
+                    isPortableApp = configFolder is null; //no config folder specified so run as portable app
+
                 Uri updateCheckUri;
 
                 switch (Environment.OSVersion.Platform)
                 {
                     case PlatformID.Win32NT:
-                        updateCheckUri = new Uri("https://go.technitium.com/?id=20");
+                        updateCheckUri = new Uri("https://go.technitium.com/?id=41");
                         break;
 
                     default:
-                        updateCheckUri = new Uri("https://go.technitium.com/?id=21");
+                        updateCheckUri = new Uri("https://go.technitium.com/?id=42");
                         break;
                 }
 
-                service = new WebService(configFolder, updateCheckUri);
-                service.Start();
+                service = new DnsWebService(isPortableApp, configFolder, updateCheckUri);
+                await service.StartAsync(throwIfBindFails);
 
-                Console.CancelKeyPress += delegate (object sender, ConsoleCancelEventArgs e)
+                Console.CancelKeyPress += delegate (object? sender, ConsoleCancelEventArgs e)
                 {
                     e.Cancel = true;
                     waitHandle.Set();
                 };
 
-                AppDomain.CurrentDomain.ProcessExit += delegate (object sender, EventArgs e)
+                AppDomain.CurrentDomain.ProcessExit += delegate (object? sender, EventArgs e)
                 {
                     waitHandle.Set();
                     exitHandle.WaitOne();
                 };
 
-                Console.WriteLine("Technitium DNS Server was started successfully.");
-                Console.WriteLine("Using config folder: " + service.ConfigFolder);
-                Console.WriteLine("");
-                Console.WriteLine("Note: Open http://" + service.WebServiceHostname + ":" + service.WebServiceHttpPort + "/ in web browser to access web console.");
-                Console.WriteLine("");
-                Console.WriteLine("Press [CTRL + C] to stop...");
+                if (Environment.OSVersion.Platform == PlatformID.Unix)
+                {
+                    psr = PosixSignalRegistration.Create(PosixSignal.SIGTERM, delegate (PosixSignalContext context)
+                    {
+                        waitHandle.Set();
+                        exitHandle.WaitOne();
+                    });
+                }
+
+                string serviceUrl;
+
+                if (service.IsWebServiceTlsEnabled)
+                    serviceUrl = $"https://{Environment.MachineName.ToLowerInvariant()}:{service.WebServiceTlsPort}";
+                else
+                    serviceUrl = $"http://{Environment.MachineName.ToLowerInvariant()}:{service.WebServiceHttpPort}";
+
+                Console.WriteLine($"Technitium DNS Server v{service.Version} was started successfully.\r\nStarted on: {service.UpTimeStamp.ToLocalTime()} Local Time\r\nUsing config folder: {service.ConfigFolder}\r\n\r\nNote: Open {serviceUrl} in web browser to access web console.\r\n\r\nPress [CTRL + C] to stop...");
 
                 waitHandle.WaitOne();
             }
@@ -81,11 +119,10 @@ namespace DnsServerApp
             }
             finally
             {
-                Console.WriteLine("");
-                Console.WriteLine("Technitium DNS Server is stopping...");
+                Console.WriteLine("\r\nTechnitium DNS Server is stopping...");
 
-                if (service != null)
-                    service.Dispose();
+                service?.Dispose();
+                psr?.Dispose();
 
                 Console.WriteLine("Technitium DNS Server was stopped successfully.");
                 exitHandle.Set();

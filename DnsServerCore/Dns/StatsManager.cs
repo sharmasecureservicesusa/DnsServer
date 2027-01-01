@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2020  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -17,66 +17,69 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 */
 
+using DnsServerCore.ApplicationCommon;
+using DnsServerCore.HttpApi.Models;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using TechnitiumLibrary.IO;
 using TechnitiumLibrary.Net;
 using TechnitiumLibrary.Net.Dns;
+using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
 namespace DnsServerCore.Dns
 {
-    public enum StatsResponseCode
-    {
-        NoError = 1,
-        ServerFailure = 2,
-        NameError = 3,
-        Refused = 4
-    }
-
-    public enum StatsResponseType
-    {
-        Authoritative = 1,
-        Recursive = 2,
-        Cached = 3,
-        Blocked = 4
-    }
-
-    public enum TopStatsType
-    {
-        Unknown = 0,
-        TopClients = 1,
-        TopDomains = 2,
-        TopBlockedDomains = 3
-    }
-
-    public class StatsManager : IDisposable
+    public sealed class StatsManager : IDisposable
     {
         #region variables
+
+        public const int STATS_TOP_LIMIT = 1000;
 
         readonly DnsServer _dnsServer;
         readonly string _statsFolder;
 
+        //lifetime counters
+        long _totalQueries;
+        long _totalNoError;
+        long _totalServerFailure;
+        long _totalNxDomain;
+        long _totalRefused;
+
+        long _totalAuthoritative;
+        long _totalRecursive;
+        long _totalCached;
+        long _totalBlocked;
+        long _totalDropped;
+
+        readonly HashSet<IPAddress> _uniqueClients = new HashSet<IPAddress>(1000);
+
+        //dashboard stats
         readonly StatCounter[] _lastHourStatCounters = new StatCounter[60];
         readonly StatCounter[] _lastHourStatCountersCopy = new StatCounter[60];
-        readonly ConcurrentDictionary<DateTime, HourlyStats> _hourlyStatsCache = new ConcurrentDictionary<DateTime, HourlyStats>();
-        readonly ConcurrentDictionary<DateTime, StatCounter> _dailyStatsCache = new ConcurrentDictionary<DateTime, StatCounter>();
+        ConcurrentDictionary<DateTime, HourlyStats> _hourlyStatsCache = new ConcurrentDictionary<DateTime, HourlyStats>(1, 24);
+        ConcurrentDictionary<DateTime, StatCounter> _dailyStatsCache = new ConcurrentDictionary<DateTime, StatCounter>(1, 7);
 
         readonly Timer _maintenanceTimer;
         const int MAINTENANCE_TIMER_INITIAL_INTERVAL = 10000;
-        const int MAINTENANCE_TIMER_INTERVAL = 10000;
+        const int MAINTENANCE_TIMER_PERIODIC_INTERVAL = 10000;
 
-        readonly BlockingCollection<StatsQueueItem> _queue = new BlockingCollection<StatsQueueItem>();
+        readonly Channel<StatsQueueItem> _channel;
+        readonly ChannelWriter<StatsQueueItem> _channelWriter;
         readonly Thread _consumerThread;
 
         readonly Timer _statsCleanupTimer;
         const int STATS_CLEANUP_TIMER_INITIAL_INTERVAL = 60 * 1000;
         const int STATS_CLEANUP_TIMER_PERIODIC_INTERVAL = 60 * 60 * 1000;
+
+        bool _enableInMemoryStats;
+        int _maxStatFileDays;
 
         #endregion
 
@@ -90,11 +93,24 @@ namespace DnsServerCore.Dns
             if (!Directory.Exists(_statsFolder))
                 Directory.CreateDirectory(_statsFolder);
 
+            UnboundedChannelOptions options = new UnboundedChannelOptions();
+            options.SingleReader = true;
+
+            _channel = Channel.CreateUnbounded<StatsQueueItem>(options);
+            _channelWriter = _channel.Writer;
+
             //load stats
             LoadLastHourStats();
 
-            //do first maintenance
-            DoMaintenance();
+            try
+            {
+                //do first maintenance
+                DoMaintenance();
+            }
+            catch (Exception ex)
+            {
+                _dnsServer.LogManager.Write(ex);
+            }
 
             //start periodic maintenance timer
             _maintenanceTimer = new Timer(delegate (object state)
@@ -105,29 +121,65 @@ namespace DnsServerCore.Dns
                 }
                 catch (Exception ex)
                 {
-                    LogManager log = dnsServer.LogManager;
-                    if (log != null)
-                        log.Write(ex);
+                    _dnsServer.LogManager.Write(ex);
                 }
-            }, null, MAINTENANCE_TIMER_INITIAL_INTERVAL, MAINTENANCE_TIMER_INTERVAL);
+            }, null, MAINTENANCE_TIMER_INITIAL_INTERVAL, MAINTENANCE_TIMER_PERIODIC_INTERVAL);
 
             //stats consumer thread
-            _consumerThread = new Thread(delegate ()
+            _consumerThread = new Thread(async delegate ()
             {
                 try
                 {
-                    foreach (StatsQueueItem item in _queue.GetConsumingEnumerable())
+                    await foreach (StatsQueueItem item in _channel.Reader.ReadAllAsync())
                     {
-                        StatCounter statCounter = _lastHourStatCounters[item._dateTime.Minute];
-                        if (statCounter != null)
-                            statCounter.Update(item._query, item._responseCode, item._responseType, item._clientIpAddress);
+                        if (_disposed)
+                            break;
+
+                        DnsResponseCode responseCode = item._response is null ? DnsResponseCode.NoError : item._response.RCODE;
+
+                        DnsServerResponseType responseType;
+
+                        if (item._response is null)
+                            responseType = DnsServerResponseType.Dropped;
+                        else if (item._response.Tag is null)
+                            responseType = DnsServerResponseType.Recursive;
+                        else
+                            responseType = (DnsServerResponseType)item._response.Tag;
+
+                        UpdateLifetimeCounters(responseCode, responseType, item._remoteEP.Address);
+
+                        StatCounter statCounter = _lastHourStatCounters[item._timestamp.Minute];
+                        if (statCounter is not null)
+                        {
+                            DnsQuestionRecord query;
+
+                            if ((item._request is not null) && (item._request.Question.Count > 0))
+                                query = item._request.Question[0];
+                            else
+                                query = null;
+
+                            statCounter.Update(query, responseCode, responseType, item._remoteEP.Address, item._protocol, item._rateLimited);
+                        }
+
+                        if ((item._request is null) || (item._response is null))
+                            continue; //skip dropped requests for apps to prevent DoS
+
+                        foreach (IDnsQueryLogger logger in _dnsServer.DnsApplicationManager.DnsQueryLoggers)
+                        {
+                            try
+                            {
+                                _ = logger.InsertLogAsync(item._timestamp, item._request, item._remoteEP, item._protocol, item._response);
+                            }
+                            catch (Exception ex)
+                            {
+                                dnsServer.LogManager.Write(ex);
+                            }
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
-                    LogManager log = dnsServer.LogManager;
-                    if (log != null)
-                        log.Write(ex);
+                    _dnsServer.LogManager.Write(ex);
                 }
             });
 
@@ -139,12 +191,14 @@ namespace DnsServerCore.Dns
             {
                 try
                 {
-                    DateTime cutoffDate = DateTime.UtcNow.AddDays(365 * -1).Date;
-                    LogManager log = dnsServer.LogManager;
+                    if (_maxStatFileDays < 1)
+                        return;
+
+                    DateTime cutoffDate = DateTime.UtcNow.AddDays(_maxStatFileDays * -1).Date;
 
                     //delete hourly logs
                     {
-                        string[] hourlyStatsFiles = Directory.GetFiles(Path.Combine(_dnsServer.ConfigFolder, "stats"), "*.stat");
+                        string[] hourlyStatsFiles = Directory.GetFiles(Path.Combine(_dnsServer.ConfigFolder, "stats"), "*.stat", SearchOption.TopDirectoryOnly);
 
                         foreach (string hourlyStatsFile in hourlyStatsFiles)
                         {
@@ -158,13 +212,11 @@ namespace DnsServerCore.Dns
                                 try
                                 {
                                     File.Delete(hourlyStatsFile);
-                                    if (log != null)
-                                        log.Write("StatsManager cleanup deleted the hourly stats file: " + hourlyStatsFile);
+                                    dnsServer.LogManager.Write("StatsManager cleanup deleted the hourly stats file: " + hourlyStatsFile);
                                 }
                                 catch (Exception ex)
                                 {
-                                    if (log != null)
-                                        log.Write(ex);
+                                    dnsServer.LogManager.Write(ex);
                                 }
                             }
                         }
@@ -172,7 +224,7 @@ namespace DnsServerCore.Dns
 
                     //delete daily logs
                     {
-                        string[] dailyStatsFiles = Directory.GetFiles(Path.Combine(_dnsServer.ConfigFolder, "stats"), "*.dstat");
+                        string[] dailyStatsFiles = Directory.GetFiles(Path.Combine(_dnsServer.ConfigFolder, "stats"), "*.dstat", SearchOption.TopDirectoryOnly);
 
                         foreach (string dailyStatsFile in dailyStatsFiles)
                         {
@@ -186,13 +238,11 @@ namespace DnsServerCore.Dns
                                 try
                                 {
                                     File.Delete(dailyStatsFile);
-                                    if (log != null)
-                                        log.Write("StatsManager cleanup deleted the daily stats file: " + dailyStatsFile);
+                                    dnsServer.LogManager.Write("StatsManager cleanup deleted the daily stats file: " + dailyStatsFile);
                                 }
                                 catch (Exception ex)
                                 {
-                                    if (log != null)
-                                        log.Write(ex);
+                                    dnsServer.LogManager.Write(ex);
                                 }
                             }
                         }
@@ -200,9 +250,7 @@ namespace DnsServerCore.Dns
                 }
                 catch (Exception ex)
                 {
-                    LogManager log = dnsServer.LogManager;
-                    if (log != null)
-                        log.Write(ex);
+                    _dnsServer.LogManager.Write(ex);
                 }
             });
 
@@ -213,58 +261,120 @@ namespace DnsServerCore.Dns
 
         #region IDisposable
 
-        private bool _disposed = false;
-        private readonly object _disposeLock = new object();
-
-        protected virtual void Dispose(bool disposing)
-        {
-            lock (_disposeLock)
-            {
-                if (_disposed)
-                    return;
-
-                if (disposing)
-                {
-                    if (_maintenanceTimer != null)
-                        _maintenanceTimer.Dispose();
-
-                    //do last maintenance
-                    DoMaintenance();
-                }
-
-                _disposed = true;
-            }
-        }
+        bool _disposed;
 
         public void Dispose()
         {
-            Dispose(true);
+            if (_disposed)
+                return;
+
+            _maintenanceTimer?.Dispose();
+            _statsCleanupTimer?.Dispose();
+
+            _channelWriter?.TryComplete();
+
+            DoMaintenance(); //do last maintenance
+
+            _disposed = true;
+            GC.SuppressFinalize(this);
         }
 
         #endregion
 
         #region private
 
-        private void LoadLastHourStats()
+        public void UpdateLifetimeCounters(DnsResponseCode responseCode, DnsServerResponseType responseType, IPAddress clientIpAddress)
         {
-            DateTime currentDateTime = DateTime.UtcNow;
-            DateTime lastHourDateTime = currentDateTime.AddMinutes(-60);
+            _totalQueries++;
 
-            HourlyStats lastHourlyStats = null;
-            DateTime lastHourlyStatsDateTime = new DateTime();
-
-            for (int i = 0; i < 60; i++)
+            if (responseType == DnsServerResponseType.Dropped)
             {
-                DateTime lastDateTime = lastHourDateTime.AddMinutes(i);
-
-                if ((lastHourlyStats == null) || (lastDateTime.Hour != lastHourlyStatsDateTime.Hour))
+                _totalDropped++;
+            }
+            else
+            {
+                switch (responseCode)
                 {
-                    lastHourlyStats = LoadHourlyStats(lastDateTime);
-                    lastHourlyStatsDateTime = lastDateTime;
+                    case DnsResponseCode.NoError:
+                        _totalNoError++;
+                        break;
+
+                    case DnsResponseCode.ServerFailure:
+                        _totalServerFailure++;
+                        break;
+
+                    case DnsResponseCode.NxDomain:
+                        _totalNxDomain++;
+                        break;
+
+                    case DnsResponseCode.Refused:
+                        _totalRefused++;
+                        break;
                 }
 
-                _lastHourStatCounters[lastDateTime.Minute] = lastHourlyStats.MinuteStats[lastDateTime.Minute];
-                _lastHourStatCountersCopy[lastDateTime.Minute] = _lastHourStatCounters[lastDateTime.Minute];
+                switch (responseType)
+                {
+                    case DnsServerResponseType.Authoritative:
+                        _totalAuthoritative++;
+                        break;
+
+                    case DnsServerResponseType.Recursive:
+                        _totalRecursive++;
+                        break;
+
+                    case DnsServerResponseType.Cached:
+                        _totalCached++;
+                        break;
+
+                    case DnsServerResponseType.Blocked:
+                        _totalBlocked++;
+                        break;
+
+                    case DnsServerResponseType.UpstreamBlocked:
+                        _totalRecursive++;
+                        _totalBlocked++;
+                        break;
+
+                    case DnsServerResponseType.UpstreamBlockedCached:
+                        _totalCached++;
+                        _totalBlocked++;
+                        break;
+                }
+
+                if (clientIpAddress.IsIPv4MappedToIPv6)
+                    clientIpAddress = clientIpAddress.MapToIPv4();
+
+                _uniqueClients.Add(clientIpAddress);
+            }
+        }
+
+        private void LoadLastHourStats()
+        {
+            try
+            {
+                DateTime currentDateTime = DateTime.UtcNow;
+                DateTime lastHourDateTime = currentDateTime.AddMinutes(-60);
+
+                HourlyStats lastHourlyStats = null;
+                DateTime lastHourlyStatsDateTime = new DateTime();
+
+                for (int i = 0; i < 60; i++)
+                {
+                    DateTime lastDateTime = lastHourDateTime.AddMinutes(i);
+
+                    if ((lastHourlyStats == null) || (lastDateTime.Hour != lastHourlyStatsDateTime.Hour))
+                    {
+                        lastHourlyStats = LoadHourlyStats(lastDateTime);
+                        lastHourlyStatsDateTime = lastDateTime;
+                    }
+
+                    _lastHourStatCounters[lastDateTime.Minute] = lastHourlyStats.MinuteStats[lastDateTime.Minute];
+                    _lastHourStatCountersCopy[lastDateTime.Minute] = _lastHourStatCounters[lastDateTime.Minute];
+                }
+            }
+            catch (Exception ex)
+            {
+                _dnsServer.LogManager.Write(ex);
             }
         }
 
@@ -292,15 +402,19 @@ namespace DnsServerCore.Dns
                 StatCounter lastStatCounter = _lastHourStatCounters[lastDateTime.Minute];
                 if ((lastStatCounter != null) && !lastStatCounter.IsLocked)
                 {
-                    //load hourly stats data
-                    HourlyStats hourlyStats = LoadHourlyStats(lastDateTime);
-
-                    //update hourly stats file
                     lastStatCounter.Lock();
-                    hourlyStats.UpdateStat(lastDateTime, lastStatCounter);
 
-                    //save hourly stats
-                    SaveHourlyStats(lastDateTime, hourlyStats);
+                    if (!_enableInMemoryStats)
+                    {
+                        //load hourly stats data
+                        HourlyStats hourlyStats = LoadHourlyStats(lastDateTime, truncate: false);
+
+                        //update hourly stats file
+                        hourlyStats.UpdateStat(lastDateTime, lastStatCounter);
+
+                        //save hourly stats
+                        SaveHourlyStats(lastDateTime, hourlyStats);
+                    }
 
                     //keep copy for api
                     _lastHourStatCountersCopy[lastDateTime.Minute] = lastStatCounter;
@@ -312,7 +426,7 @@ namespace DnsServerCore.Dns
 
             //remove old data from hourly stats cache
             {
-                DateTime threshold = DateTime.UtcNow.AddHours(-24);
+                DateTime threshold = currentDateTime.AddHours(-24);
                 threshold = new DateTime(threshold.Year, threshold.Month, threshold.Day, threshold.Hour, 0, 0, DateTimeKind.Utc);
 
                 List<DateTime> _keysToRemove = new List<DateTime>();
@@ -327,9 +441,24 @@ namespace DnsServerCore.Dns
                     _hourlyStatsCache.TryRemove(key, out _);
             }
 
+            //unload minute stats and truncate data from hourly stats cache for data older than last hour
+            {
+                DateTime lastHourThreshold = currentDateTime.AddHours(-1);
+                lastHourThreshold = new DateTime(lastHourThreshold.Year, lastHourThreshold.Month, lastHourThreshold.Day, lastHourThreshold.Hour, 0, 0, DateTimeKind.Utc);
+
+                foreach (KeyValuePair<DateTime, HourlyStats> item in _hourlyStatsCache)
+                {
+                    if (item.Key < lastHourThreshold)
+                    {
+                        item.Value.UnloadMinuteStats();
+                        item.Value.Truncate(STATS_TOP_LIMIT);
+                    }
+                }
+            }
+
             //remove old data from daily stats cache
             {
-                DateTime threshold = DateTime.UtcNow.AddMonths(-12);
+                DateTime threshold = currentDateTime.AddMonths(-12);
                 threshold = new DateTime(threshold.Year, threshold.Month, 1, 0, 0, 0, DateTimeKind.Utc);
 
                 List<DateTime> _keysToRemove = new List<DateTime>();
@@ -345,13 +474,16 @@ namespace DnsServerCore.Dns
             }
         }
 
-        private HourlyStats LoadHourlyStats(DateTime dateTime)
+        private HourlyStats LoadHourlyStats(DateTime dateTime, bool forceReload = false, bool ifNotExistsReturnEmptyHourlyStats = false, bool truncate = true)
         {
+            if (_enableInMemoryStats)
+                return HourlyStats.Empty;
+
             DateTime hourlyDateTime = new DateTime(dateTime.Year, dateTime.Month, dateTime.Day, dateTime.Hour, 0, 0, 0, DateTimeKind.Utc);
 
-            if (!_hourlyStatsCache.TryGetValue(hourlyDateTime, out HourlyStats hourlyStats))
+            if (forceReload || !_hourlyStatsCache.TryGetValue(hourlyDateTime, out HourlyStats hourlyStats) || (hourlyStats.Truncated && !truncate) || ReferenceEquals(hourlyStats, HourlyStats.Empty))
             {
-                string hourlyStatsFile = Path.Combine(_statsFolder, dateTime.ToString("yyyyMMddHH") + ".stat");
+                string hourlyStatsFile = Path.Combine(_statsFolder, dateTime.ToString("yyyyMMddHH", CultureInfo.InvariantCulture) + ".stat");
 
                 if (File.Exists(hourlyStatsFile))
                 {
@@ -361,26 +493,29 @@ namespace DnsServerCore.Dns
                         {
                             hourlyStats = new HourlyStats(new BinaryReader(fS));
                         }
+
+                        if (truncate)
+                            hourlyStats.Truncate(STATS_TOP_LIMIT);
                     }
                     catch (Exception ex)
                     {
-                        LogManager log = _dnsServer.LogManager;
-                        if (log != null)
-                            log.Write(ex);
+                        _dnsServer.LogManager.Write(ex);
 
-                        hourlyStats = new HourlyStats();
+                        if (ifNotExistsReturnEmptyHourlyStats)
+                            hourlyStats = HourlyStats.Empty;
+                        else
+                            hourlyStats = new HourlyStats();
                     }
                 }
                 else
                 {
-                    hourlyStats = new HourlyStats();
+                    if (ifNotExistsReturnEmptyHourlyStats)
+                        hourlyStats = HourlyStats.Empty;
+                    else
+                        hourlyStats = new HourlyStats();
                 }
 
-                if (!_hourlyStatsCache.TryAdd(hourlyDateTime, hourlyStats))
-                {
-                    if (!_hourlyStatsCache.TryGetValue(hourlyDateTime, out hourlyStats))
-                        throw new DnsServerException("Unable to load hourly stats.");
-                }
+                _hourlyStatsCache[hourlyDateTime] = hourlyStats;
             }
 
             return hourlyStats;
@@ -388,11 +523,14 @@ namespace DnsServerCore.Dns
 
         private StatCounter LoadDailyStats(DateTime dateTime)
         {
+            if (_enableInMemoryStats)
+                return StatCounter.Empty;
+
             DateTime dailyDateTime = new DateTime(dateTime.Year, dateTime.Month, dateTime.Day, 0, 0, 0, 0, DateTimeKind.Utc);
 
             if (!_dailyStatsCache.TryGetValue(dailyDateTime, out StatCounter dailyStats))
             {
-                string dailyStatsFile = Path.Combine(_statsFolder, dateTime.ToString("yyyyMMdd") + ".dstat");
+                string dailyStatsFile = Path.Combine(_statsFolder, dateTime.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".dstat");
 
                 if (File.Exists(dailyStatsFile))
                 {
@@ -402,28 +540,37 @@ namespace DnsServerCore.Dns
                         {
                             dailyStats = new StatCounter(new BinaryReader(fS));
                         }
+
+                        //check if existing file could be truncated to avoid loading unnecessary data in memory
+                        if (dailyStats.Truncate(STATS_TOP_LIMIT))
+                        {
+                            SaveDailyStats(dailyDateTime, dailyStats); //save truncated file
+                            GC.Collect(2, GCCollectionMode.Optimized, true); //do GC collection to remove truncated data from memory, which can be huge
+                        }
                     }
                     catch (Exception ex)
                     {
-                        LogManager log = _dnsServer.LogManager;
-                        if (log != null)
-                            log.Write(ex);
+                        _dnsServer.LogManager.Write(ex);
                     }
                 }
 
-                if (dailyStats == null)
+                if (dailyStats is null)
                 {
                     dailyStats = new StatCounter();
                     dailyStats.Lock();
 
                     for (int hour = 0; hour < 24; hour++) //hours
                     {
-                        HourlyStats hourlyStats = LoadHourlyStats(dailyDateTime.AddHours(hour));
+                        HourlyStats hourlyStats = LoadHourlyStats(dailyDateTime.AddHours(hour), ifNotExistsReturnEmptyHourlyStats: true, truncate: false);
                         dailyStats.Merge(hourlyStats.HourStat);
                     }
 
                     if (dailyStats.TotalQueries > 0)
+                    {
+                        _ = dailyStats.Truncate(STATS_TOP_LIMIT);
                         SaveDailyStats(dailyDateTime, dailyStats);
+                        GC.Collect(2, GCCollectionMode.Optimized, true); //do GC collection to remove hourly data from memory, which can be huge
+                    }
                 }
 
                 if (!_dailyStatsCache.TryAdd(dailyDateTime, dailyStats))
@@ -438,7 +585,10 @@ namespace DnsServerCore.Dns
 
         private void SaveHourlyStats(DateTime dateTime, HourlyStats hourlyStats)
         {
-            string hourlyStatsFile = Path.Combine(_statsFolder, dateTime.ToString("yyyyMMddHH") + ".stat");
+            if (hourlyStats.Truncated)
+                throw new InvalidOperationException();
+
+            string hourlyStatsFile = Path.Combine(_statsFolder, dateTime.ToString("yyyyMMddHH", CultureInfo.InvariantCulture) + ".stat");
 
             try
             {
@@ -449,15 +599,13 @@ namespace DnsServerCore.Dns
             }
             catch (Exception ex)
             {
-                LogManager log = _dnsServer.LogManager;
-                if (log != null)
-                    log.Write(ex);
+                _dnsServer.LogManager.Write(ex);
             }
         }
 
         private void SaveDailyStats(DateTime dateTime, StatCounter dailyStats)
         {
-            string dailyStatsFile = Path.Combine(_statsFolder, dateTime.ToString("yyyyMMdd") + ".dstat");
+            string dailyStatsFile = Path.Combine(_statsFolder, dateTime.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".dstat");
 
             try
             {
@@ -468,9 +616,7 @@ namespace DnsServerCore.Dns
             }
             catch (Exception ex)
             {
-                LogManager log = _dnsServer.LogManager;
-                if (log != null)
-                    log.Write(ex);
+                _dnsServer.LogManager.Write(ex);
             }
         }
 
@@ -480,8 +626,8 @@ namespace DnsServerCore.Dns
             for (int i = 0; i < _lastHourStatCountersCopy.Length; i++)
                 _lastHourStatCountersCopy[i] = null;
 
-            _hourlyStatsCache.Clear();
-            _dailyStatsCache.Clear();
+            _hourlyStatsCache = new ConcurrentDictionary<DateTime, HourlyStats>(1, 24);
+            _dailyStatsCache = new ConcurrentDictionary<DateTime, StatCounter>(1, 7);
         }
 
         #endregion
@@ -509,66 +655,31 @@ namespace DnsServerCore.Dns
             Flush();
         }
 
-        public void Update(DnsDatagram response, IPAddress clientIpAddress)
+        public void QueueUpdate(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, DnsDatagram response, bool rateLimited)
         {
-            StatsResponseCode responseCode;
-
-            switch (response.RCODE)
-            {
-                case DnsResponseCode.NoError:
-                    responseCode = StatsResponseCode.NoError;
-                    break;
-
-                case DnsResponseCode.ServerFailure:
-                    responseCode = StatsResponseCode.ServerFailure;
-                    break;
-
-                case DnsResponseCode.NameError:
-                    responseCode = StatsResponseCode.NameError;
-                    break;
-
-                case DnsResponseCode.Refused:
-                    responseCode = StatsResponseCode.Refused;
-                    break;
-
-                default:
-                    return;
-            }
-
-            StatsResponseType responseType;
-
-            if (response.Tag == null)
-                responseType = StatsResponseType.Recursive;
-            else
-                responseType = (StatsResponseType)response.Tag;
-
-            StatsQueueItem item;
-
-            if (response.QDCOUNT > 0)
-                item = new StatsQueueItem(response.Question[0], responseCode, responseType, clientIpAddress);
-            else
-                item = new StatsQueueItem(new DnsQuestionRecord("", DnsResourceRecordType.ANY, DnsClass.IN), responseCode, responseType, clientIpAddress);
-
-            _queue.Add(item);
+            _channelWriter.TryWrite(new StatsQueueItem(request, remoteEP, protocol, response, rateLimited));
         }
 
-        public Dictionary<string, List<KeyValuePair<string, int>>> GetLastHourStats()
+        public DashboardStats GetLastHourMinuteWiseStats(bool utcFormat)
         {
             StatCounter totalStatCounter = new StatCounter();
             totalStatCounter.Lock();
 
-            List<KeyValuePair<string, int>> totalQueriesPerInterval = new List<KeyValuePair<string, int>>(60);
-            List<KeyValuePair<string, int>> totalNoErrorPerInterval = new List<KeyValuePair<string, int>>(60);
-            List<KeyValuePair<string, int>> totalServerFailurePerInterval = new List<KeyValuePair<string, int>>(60);
-            List<KeyValuePair<string, int>> totalNameErrorPerInterval = new List<KeyValuePair<string, int>>(60);
-            List<KeyValuePair<string, int>> totalRefusedPerInterval = new List<KeyValuePair<string, int>>(60);
+            string[] labels = new string[60];
 
-            List<KeyValuePair<string, int>> totalAuthHitPerInterval = new List<KeyValuePair<string, int>>(60);
-            List<KeyValuePair<string, int>> totalRecursionsPerInterval = new List<KeyValuePair<string, int>>(60);
-            List<KeyValuePair<string, int>> totalCacheHitPerInterval = new List<KeyValuePair<string, int>>(60);
-            List<KeyValuePair<string, int>> totalBlockedPerInterval = new List<KeyValuePair<string, int>>(60);
+            long[] totalQueriesPerInterval = new long[60];
+            long[] totalNoErrorPerInterval = new long[60];
+            long[] totalServerFailurePerInterval = new long[60];
+            long[] totalNxDomainPerInterval = new long[60];
+            long[] totalRefusedPerInterval = new long[60];
 
-            List<KeyValuePair<string, int>> totalClientsPerInterval = new List<KeyValuePair<string, int>>(60);
+            long[] totalAuthHitPerInterval = new long[60];
+            long[] totalRecursionsPerInterval = new long[60];
+            long[] totalCacheHitPerInterval = new long[60];
+            long[] totalBlockedPerInterval = new long[60];
+            long[] totalDroppedPerInterval = new long[60];
+
+            long[] totalClientsPerInterval = new long[60];
 
             DateTime lastHourDateTime = DateTime.UtcNow.AddMinutes(-60);
             lastHourDateTime = new DateTime(lastHourDateTime.Year, lastHourDateTime.Month, lastHourDateTime.Day, lastHourDateTime.Hour, lastHourDateTime.Minute, 0, DateTimeKind.Utc);
@@ -576,359 +687,148 @@ namespace DnsServerCore.Dns
             for (int minute = 0; minute < 60; minute++)
             {
                 DateTime lastDateTime = lastHourDateTime.AddMinutes(minute);
-                string label = lastDateTime.ToLocalTime().ToString("HH:mm");
+                string label;
 
-                StatCounter statCounter = _lastHourStatCountersCopy[lastDateTime.Minute];
-                if ((statCounter != null) && statCounter.IsLocked)
-                {
-                    totalStatCounter.Merge(statCounter);
-
-                    totalQueriesPerInterval.Add(new KeyValuePair<string, int>(label, statCounter.TotalQueries));
-                    totalNoErrorPerInterval.Add(new KeyValuePair<string, int>(label, statCounter.TotalNoError));
-                    totalServerFailurePerInterval.Add(new KeyValuePair<string, int>(label, statCounter.TotalServerFailure));
-                    totalNameErrorPerInterval.Add(new KeyValuePair<string, int>(label, statCounter.TotalNameError));
-                    totalRefusedPerInterval.Add(new KeyValuePair<string, int>(label, statCounter.TotalRefused));
-
-                    totalAuthHitPerInterval.Add(new KeyValuePair<string, int>(label, statCounter.TotalAuthoritative));
-                    totalRecursionsPerInterval.Add(new KeyValuePair<string, int>(label, statCounter.TotalRecursive));
-                    totalCacheHitPerInterval.Add(new KeyValuePair<string, int>(label, statCounter.TotalCached));
-                    totalBlockedPerInterval.Add(new KeyValuePair<string, int>(label, statCounter.TotalBlocked));
-
-                    totalClientsPerInterval.Add(new KeyValuePair<string, int>(label, statCounter.TotalClients));
-                }
+                if (utcFormat)
+                    label = lastDateTime.AddMinutes(1).ToString("O", CultureInfo.InvariantCulture);
                 else
+                    label = lastDateTime.AddMinutes(1).ToLocalTime().ToString("HH:mm", CultureInfo.InvariantCulture);
+
+                labels[minute] = label;
+
+                StatCounter statCounter = _lastHourStatCountersCopy[lastDateTime.Minute];
+                if ((statCounter != null) && statCounter.IsLocked)
                 {
-                    totalQueriesPerInterval.Add(new KeyValuePair<string, int>(label, 0));
-                    totalNoErrorPerInterval.Add(new KeyValuePair<string, int>(label, 0));
-                    totalServerFailurePerInterval.Add(new KeyValuePair<string, int>(label, 0));
-                    totalNameErrorPerInterval.Add(new KeyValuePair<string, int>(label, 0));
-                    totalRefusedPerInterval.Add(new KeyValuePair<string, int>(label, 0));
+                    totalStatCounter.Merge(statCounter);
 
-                    totalAuthHitPerInterval.Add(new KeyValuePair<string, int>(label, 0));
-                    totalRecursionsPerInterval.Add(new KeyValuePair<string, int>(label, 0));
-                    totalCacheHitPerInterval.Add(new KeyValuePair<string, int>(label, 0));
-                    totalBlockedPerInterval.Add(new KeyValuePair<string, int>(label, 0));
+                    totalQueriesPerInterval[minute] = statCounter.TotalQueries;
 
-                    totalClientsPerInterval.Add(new KeyValuePair<string, int>(label, 0));
+                    totalNoErrorPerInterval[minute] = statCounter.TotalNoError;
+                    totalServerFailurePerInterval[minute] = statCounter.TotalServerFailure;
+                    totalNxDomainPerInterval[minute] = statCounter.TotalNxDomain;
+                    totalRefusedPerInterval[minute] = statCounter.TotalRefused;
+
+                    totalAuthHitPerInterval[minute] = statCounter.TotalAuthoritative;
+                    totalRecursionsPerInterval[minute] = statCounter.TotalRecursive;
+                    totalCacheHitPerInterval[minute] = statCounter.TotalCached;
+                    totalBlockedPerInterval[minute] = statCounter.TotalBlocked;
+                    totalDroppedPerInterval[minute] = statCounter.TotalDropped;
+
+                    totalClientsPerInterval[minute] = statCounter.TotalClients;
                 }
             }
 
-            Dictionary<string, List<KeyValuePair<string, int>>> data = new Dictionary<string, List<KeyValuePair<string, int>>>();
-
+            DashboardStats.ChartData mainChartData = new DashboardStats.ChartData()
             {
-                List<KeyValuePair<string, int>> stats = new List<KeyValuePair<string, int>>(10);
+                Labels = labels,
+                DataSets =
+                [
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Total",
+                        Data = totalQueriesPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "No Error",
+                        Data = totalNoErrorPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Server Failure",
+                        Data = totalServerFailurePerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "NX Domain",
+                        Data = totalNxDomainPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Refused",
+                        Data = totalRefusedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Authoritative",
+                        Data = totalAuthHitPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Recursive",
+                        Data = totalRecursionsPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Cached",
+                        Data = totalCacheHitPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Blocked",
+                        Data = totalBlockedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Dropped",
+                        Data = totalDroppedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Clients",
+                        Data = totalClientsPerInterval
+                    }
+                ]
+            };
 
-                stats.Add(new KeyValuePair<string, int>("totalQueries", totalStatCounter.TotalQueries));
-                stats.Add(new KeyValuePair<string, int>("totalNoError", totalStatCounter.TotalNoError));
-                stats.Add(new KeyValuePair<string, int>("totalServerFailure", totalStatCounter.TotalServerFailure));
-                stats.Add(new KeyValuePair<string, int>("totalNameError", totalStatCounter.TotalNameError));
-                stats.Add(new KeyValuePair<string, int>("totalRefused", totalStatCounter.TotalRefused));
-
-                stats.Add(new KeyValuePair<string, int>("totalAuthoritative", totalStatCounter.TotalAuthoritative));
-                stats.Add(new KeyValuePair<string, int>("totalRecursive", totalStatCounter.TotalRecursive));
-                stats.Add(new KeyValuePair<string, int>("totalCached", totalStatCounter.TotalCached));
-                stats.Add(new KeyValuePair<string, int>("totalBlocked", totalStatCounter.TotalBlocked));
-
-                stats.Add(new KeyValuePair<string, int>("totalClients", totalStatCounter.TotalClients));
-
-                data.Add("stats", stats);
-            }
-
-            data.Add("totalQueriesPerInterval", totalQueriesPerInterval);
-            data.Add("totalNoErrorPerInterval", totalNoErrorPerInterval);
-            data.Add("totalServerFailurePerInterval", totalServerFailurePerInterval);
-            data.Add("totalNameErrorPerInterval", totalNameErrorPerInterval);
-            data.Add("totalRefusedPerInterval", totalRefusedPerInterval);
-
-            data.Add("totalAuthHitPerInterval", totalAuthHitPerInterval);
-            data.Add("totalRecursionsPerInterval", totalRecursionsPerInterval);
-            data.Add("totalCacheHitPerInterval", totalCacheHitPerInterval);
-            data.Add("totalBlockedPerInterval", totalBlockedPerInterval);
-
-            data.Add("totalClientsPerInterval", totalClientsPerInterval);
-
-            data.Add("topDomains", totalStatCounter.GetTopDomains(10));
-            data.Add("topBlockedDomains", totalStatCounter.GetTopBlockedDomains(10));
-            data.Add("topClients", totalStatCounter.GetTopClients(10));
-            data.Add("queryTypes", totalStatCounter.GetTopQueryTypes(5));
-
-            return data;
+            return new DashboardStats()
+            {
+                Stats = totalStatCounter.GetStatsData(),
+                MainChartData = mainChartData,
+                QueryResponseChartData = totalStatCounter.GetQueryResponseChartData(),
+                QueryTypeChartData = totalStatCounter.GetTopQueryTypesChartData(),
+                ProtocolTypeChartData = totalStatCounter.GetTopProtocolTypesChartData(),
+                TopClients = totalStatCounter.GetTopClientStats(10),
+                TopDomains = totalStatCounter.GetTopDomainStats(10),
+                TopBlockedDomains = totalStatCounter.GetTopBlockedDomainStats(10)
+            };
         }
 
-        public Dictionary<string, List<KeyValuePair<string, int>>> GetLastDayStats()
+        public DashboardStats GetLastDayHourWiseStats(bool utcFormat)
+        {
+            return GetHourWiseStats(DateTime.UtcNow.AddHours(-24), 24, utcFormat);
+        }
+
+        public DashboardStats GetLastWeekDayWiseStats(bool utcFormat)
+        {
+            return GetDayWiseStats(DateTime.UtcNow.AddDays(-7).Date, 7, utcFormat);
+        }
+
+        public DashboardStats GetLastMonthDayWiseStats(bool utcFormat)
+        {
+            return GetDayWiseStats(DateTime.UtcNow.AddDays(-31).Date, 31, utcFormat);
+        }
+
+        public DashboardStats GetLastYearMonthWiseStats(bool utcFormat)
         {
             StatCounter totalStatCounter = new StatCounter();
             totalStatCounter.Lock();
 
-            List<KeyValuePair<string, int>> totalQueriesPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalNoErrorPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalServerFailurePerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalNameErrorPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalRefusedPerInterval = new List<KeyValuePair<string, int>>();
-
-            List<KeyValuePair<string, int>> totalAuthHitPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalRecursionsPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalCacheHitPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalBlockedPerInterval = new List<KeyValuePair<string, int>>();
-
-            List<KeyValuePair<string, int>> totalClientsPerInterval = new List<KeyValuePair<string, int>>();
-
-            DateTime lastDayDateTime = DateTime.UtcNow.AddHours(-24);
-            lastDayDateTime = new DateTime(lastDayDateTime.Year, lastDayDateTime.Month, lastDayDateTime.Day, lastDayDateTime.Hour, 0, 0, DateTimeKind.Utc);
-
-            for (int hour = 0; hour < 24; hour++)
-            {
-                DateTime lastDateTime = lastDayDateTime.AddHours(hour);
-                string label = lastDateTime.ToLocalTime().ToString("MM/dd HH") + ":00";
-
-                HourlyStats hourlyStats = LoadHourlyStats(lastDateTime);
-                StatCounter hourlyStatCounter = hourlyStats.HourStat;
-
-                totalStatCounter.Merge(hourlyStatCounter);
-
-                totalQueriesPerInterval.Add(new KeyValuePair<string, int>(label, hourlyStatCounter.TotalQueries));
-                totalNoErrorPerInterval.Add(new KeyValuePair<string, int>(label, hourlyStatCounter.TotalNoError));
-                totalServerFailurePerInterval.Add(new KeyValuePair<string, int>(label, hourlyStatCounter.TotalServerFailure));
-                totalNameErrorPerInterval.Add(new KeyValuePair<string, int>(label, hourlyStatCounter.TotalNameError));
-                totalRefusedPerInterval.Add(new KeyValuePair<string, int>(label, hourlyStatCounter.TotalRefused));
-
-                totalAuthHitPerInterval.Add(new KeyValuePair<string, int>(label, hourlyStatCounter.TotalAuthoritative));
-                totalRecursionsPerInterval.Add(new KeyValuePair<string, int>(label, hourlyStatCounter.TotalRecursive));
-                totalCacheHitPerInterval.Add(new KeyValuePair<string, int>(label, hourlyStatCounter.TotalCached));
-                totalBlockedPerInterval.Add(new KeyValuePair<string, int>(label, hourlyStatCounter.TotalBlocked));
-
-                totalClientsPerInterval.Add(new KeyValuePair<string, int>(label, hourlyStatCounter.TotalClients));
-            }
-
-            Dictionary<string, List<KeyValuePair<string, int>>> data = new Dictionary<string, List<KeyValuePair<string, int>>>();
-
-            {
-                List<KeyValuePair<string, int>> stats = new List<KeyValuePair<string, int>>(6);
-
-                stats.Add(new KeyValuePair<string, int>("totalQueries", totalStatCounter.TotalQueries));
-                stats.Add(new KeyValuePair<string, int>("totalNoError", totalStatCounter.TotalNoError));
-                stats.Add(new KeyValuePair<string, int>("totalServerFailure", totalStatCounter.TotalServerFailure));
-                stats.Add(new KeyValuePair<string, int>("totalNameError", totalStatCounter.TotalNameError));
-                stats.Add(new KeyValuePair<string, int>("totalRefused", totalStatCounter.TotalRefused));
-
-                stats.Add(new KeyValuePair<string, int>("totalAuthoritative", totalStatCounter.TotalAuthoritative));
-                stats.Add(new KeyValuePair<string, int>("totalRecursive", totalStatCounter.TotalRecursive));
-                stats.Add(new KeyValuePair<string, int>("totalCached", totalStatCounter.TotalCached));
-                stats.Add(new KeyValuePair<string, int>("totalBlocked", totalStatCounter.TotalBlocked));
-
-                stats.Add(new KeyValuePair<string, int>("totalClients", totalStatCounter.TotalClients));
-
-                data.Add("stats", stats);
-            }
-
-            data.Add("totalQueriesPerInterval", totalQueriesPerInterval);
-            data.Add("totalNoErrorPerInterval", totalNoErrorPerInterval);
-            data.Add("totalServerFailurePerInterval", totalServerFailurePerInterval);
-            data.Add("totalNameErrorPerInterval", totalNameErrorPerInterval);
-            data.Add("totalRefusedPerInterval", totalRefusedPerInterval);
-
-            data.Add("totalAuthHitPerInterval", totalAuthHitPerInterval);
-            data.Add("totalRecursionsPerInterval", totalRecursionsPerInterval);
-            data.Add("totalCacheHitPerInterval", totalCacheHitPerInterval);
-            data.Add("totalBlockedPerInterval", totalBlockedPerInterval);
-
-            data.Add("totalClientsPerInterval", totalClientsPerInterval);
-
-            data.Add("topDomains", totalStatCounter.GetTopDomains(10));
-            data.Add("topBlockedDomains", totalStatCounter.GetTopBlockedDomains(10));
-            data.Add("topClients", totalStatCounter.GetTopClients(10));
-            data.Add("queryTypes", totalStatCounter.GetTopQueryTypes(5));
-
-            return data;
-        }
-
-        public Dictionary<string, List<KeyValuePair<string, int>>> GetLastWeekStats()
-        {
-            StatCounter totalStatCounter = new StatCounter();
-            totalStatCounter.Lock();
-
-            List<KeyValuePair<string, int>> totalQueriesPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalNoErrorPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalServerFailurePerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalNameErrorPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalRefusedPerInterval = new List<KeyValuePair<string, int>>();
-
-            List<KeyValuePair<string, int>> totalAuthHitPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalRecursionsPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalCacheHitPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalBlockedPerInterval = new List<KeyValuePair<string, int>>();
-
-            List<KeyValuePair<string, int>> totalClientsPerInterval = new List<KeyValuePair<string, int>>();
-
-            DateTime lastWeekDateTime = DateTime.UtcNow.AddDays(-7);
-            lastWeekDateTime = new DateTime(lastWeekDateTime.Year, lastWeekDateTime.Month, lastWeekDateTime.Day, 0, 0, 0, DateTimeKind.Utc);
-
-            for (int day = 0; day < 7; day++) //days
-            {
-                DateTime lastDayDateTime = lastWeekDateTime.AddDays(day);
-                string label = lastDayDateTime.ToLocalTime().ToString("MM/dd");
-
-                StatCounter dailyStatCounter = LoadDailyStats(lastDayDateTime);
-                totalStatCounter.Merge(dailyStatCounter);
-
-                totalQueriesPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalQueries));
-                totalNoErrorPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalNoError));
-                totalServerFailurePerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalServerFailure));
-                totalNameErrorPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalNameError));
-                totalRefusedPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalRefused));
-
-                totalAuthHitPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalAuthoritative));
-                totalRecursionsPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalRecursive));
-                totalCacheHitPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalCached));
-                totalBlockedPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalBlocked));
-
-                totalClientsPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalClients));
-            }
-
-            Dictionary<string, List<KeyValuePair<string, int>>> data = new Dictionary<string, List<KeyValuePair<string, int>>>();
-
-            {
-                List<KeyValuePair<string, int>> stats = new List<KeyValuePair<string, int>>(6);
-
-                stats.Add(new KeyValuePair<string, int>("totalQueries", totalStatCounter.TotalQueries));
-                stats.Add(new KeyValuePair<string, int>("totalNoError", totalStatCounter.TotalNoError));
-                stats.Add(new KeyValuePair<string, int>("totalServerFailure", totalStatCounter.TotalServerFailure));
-                stats.Add(new KeyValuePair<string, int>("totalNameError", totalStatCounter.TotalNameError));
-                stats.Add(new KeyValuePair<string, int>("totalRefused", totalStatCounter.TotalRefused));
-
-                stats.Add(new KeyValuePair<string, int>("totalAuthoritative", totalStatCounter.TotalAuthoritative));
-                stats.Add(new KeyValuePair<string, int>("totalRecursive", totalStatCounter.TotalRecursive));
-                stats.Add(new KeyValuePair<string, int>("totalCached", totalStatCounter.TotalCached));
-                stats.Add(new KeyValuePair<string, int>("totalBlocked", totalStatCounter.TotalBlocked));
-
-                stats.Add(new KeyValuePair<string, int>("totalClients", totalStatCounter.TotalClients));
-
-                data.Add("stats", stats);
-            }
-
-            data.Add("totalQueriesPerInterval", totalQueriesPerInterval);
-            data.Add("totalNoErrorPerInterval", totalNoErrorPerInterval);
-            data.Add("totalServerFailurePerInterval", totalServerFailurePerInterval);
-            data.Add("totalNameErrorPerInterval", totalNameErrorPerInterval);
-            data.Add("totalRefusedPerInterval", totalRefusedPerInterval);
-
-            data.Add("totalAuthHitPerInterval", totalAuthHitPerInterval);
-            data.Add("totalRecursionsPerInterval", totalRecursionsPerInterval);
-            data.Add("totalCacheHitPerInterval", totalCacheHitPerInterval);
-            data.Add("totalBlockedPerInterval", totalBlockedPerInterval);
-
-            data.Add("totalClientsPerInterval", totalClientsPerInterval);
-
-            data.Add("topDomains", totalStatCounter.GetTopDomains(10));
-            data.Add("topBlockedDomains", totalStatCounter.GetTopBlockedDomains(10));
-            data.Add("topClients", totalStatCounter.GetTopClients(10));
-            data.Add("queryTypes", totalStatCounter.GetTopQueryTypes(5));
-
-            return data;
-        }
-
-        public Dictionary<string, List<KeyValuePair<string, int>>> GetLastMonthStats()
-        {
-            StatCounter totalStatCounter = new StatCounter();
-            totalStatCounter.Lock();
-
-            List<KeyValuePair<string, int>> totalQueriesPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalNoErrorPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalServerFailurePerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalNameErrorPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalRefusedPerInterval = new List<KeyValuePair<string, int>>();
-
-            List<KeyValuePair<string, int>> totalAuthHitPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalRecursionsPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalCacheHitPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalBlockedPerInterval = new List<KeyValuePair<string, int>>();
-
-            List<KeyValuePair<string, int>> totalClientsPerInterval = new List<KeyValuePair<string, int>>();
-
-            DateTime lastMonthDateTime = DateTime.UtcNow.AddDays(-31);
-            lastMonthDateTime = new DateTime(lastMonthDateTime.Year, lastMonthDateTime.Month, lastMonthDateTime.Day, 0, 0, 0, DateTimeKind.Utc);
-
-            for (int day = 0; day < 31; day++) //days
-            {
-                DateTime lastDayDateTime = lastMonthDateTime.AddDays(day);
-                string label = lastDayDateTime.ToLocalTime().ToString("MM/dd");
-
-                StatCounter dailyStatCounter = LoadDailyStats(lastDayDateTime);
-                totalStatCounter.Merge(dailyStatCounter);
-
-                totalQueriesPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalQueries));
-                totalNoErrorPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalNoError));
-                totalServerFailurePerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalServerFailure));
-                totalNameErrorPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalNameError));
-                totalRefusedPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalRefused));
-
-                totalAuthHitPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalAuthoritative));
-                totalRecursionsPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalRecursive));
-                totalCacheHitPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalCached));
-                totalBlockedPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalBlocked));
-
-                totalClientsPerInterval.Add(new KeyValuePair<string, int>(label, dailyStatCounter.TotalClients));
-            }
-
-            Dictionary<string, List<KeyValuePair<string, int>>> data = new Dictionary<string, List<KeyValuePair<string, int>>>();
-
-            {
-                List<KeyValuePair<string, int>> stats = new List<KeyValuePair<string, int>>(6);
-
-                stats.Add(new KeyValuePair<string, int>("totalQueries", totalStatCounter.TotalQueries));
-                stats.Add(new KeyValuePair<string, int>("totalNoError", totalStatCounter.TotalNoError));
-                stats.Add(new KeyValuePair<string, int>("totalServerFailure", totalStatCounter.TotalServerFailure));
-                stats.Add(new KeyValuePair<string, int>("totalNameError", totalStatCounter.TotalNameError));
-                stats.Add(new KeyValuePair<string, int>("totalRefused", totalStatCounter.TotalRefused));
-
-                stats.Add(new KeyValuePair<string, int>("totalAuthoritative", totalStatCounter.TotalAuthoritative));
-                stats.Add(new KeyValuePair<string, int>("totalRecursive", totalStatCounter.TotalRecursive));
-                stats.Add(new KeyValuePair<string, int>("totalCached", totalStatCounter.TotalCached));
-                stats.Add(new KeyValuePair<string, int>("totalBlocked", totalStatCounter.TotalBlocked));
-
-                stats.Add(new KeyValuePair<string, int>("totalClients", totalStatCounter.TotalClients));
-
-                data.Add("stats", stats);
-            }
-
-            data.Add("totalQueriesPerInterval", totalQueriesPerInterval);
-            data.Add("totalNoErrorPerInterval", totalNoErrorPerInterval);
-            data.Add("totalServerFailurePerInterval", totalServerFailurePerInterval);
-            data.Add("totalNameErrorPerInterval", totalNameErrorPerInterval);
-            data.Add("totalRefusedPerInterval", totalRefusedPerInterval);
-
-            data.Add("totalAuthHitPerInterval", totalAuthHitPerInterval);
-            data.Add("totalRecursionsPerInterval", totalRecursionsPerInterval);
-            data.Add("totalCacheHitPerInterval", totalCacheHitPerInterval);
-            data.Add("totalBlockedPerInterval", totalBlockedPerInterval);
-
-            data.Add("totalClientsPerInterval", totalClientsPerInterval);
-
-            data.Add("topDomains", totalStatCounter.GetTopDomains(10));
-            data.Add("topBlockedDomains", totalStatCounter.GetTopBlockedDomains(10));
-            data.Add("topClients", totalStatCounter.GetTopClients(10));
-            data.Add("queryTypes", totalStatCounter.GetTopQueryTypes(5));
-
-            return data;
-        }
-
-        public Dictionary<string, List<KeyValuePair<string, int>>> GetLastYearStats()
-        {
-            StatCounter totalStatCounter = new StatCounter();
-            totalStatCounter.Lock();
-
-            List<KeyValuePair<string, int>> totalQueriesPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalNoErrorPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalServerFailurePerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalNameErrorPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalRefusedPerInterval = new List<KeyValuePair<string, int>>();
-
-            List<KeyValuePair<string, int>> totalAuthHitPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalRecursionsPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalCacheHitPerInterval = new List<KeyValuePair<string, int>>();
-            List<KeyValuePair<string, int>> totalBlockedPerInterval = new List<KeyValuePair<string, int>>();
-
-            List<KeyValuePair<string, int>> totalClientsPerInterval = new List<KeyValuePair<string, int>>();
+            string[] labels = new string[12];
+
+            long[] totalQueriesPerInterval = new long[12];
+            long[] totalNoErrorPerInterval = new long[12];
+            long[] totalServerFailurePerInterval = new long[12];
+            long[] totalNxDomainPerInterval = new long[12];
+            long[] totalRefusedPerInterval = new long[12];
+
+            long[] totalAuthHitPerInterval = new long[12];
+            long[] totalRecursionsPerInterval = new long[12];
+            long[] totalCacheHitPerInterval = new long[12];
+            long[] totalBlockedPerInterval = new long[12];
+            long[] totalDroppedPerInterval = new long[12];
+
+            long[] totalClientsPerInterval = new long[12];
 
             DateTime lastYearDateTime = DateTime.UtcNow.AddMonths(-12);
             lastYearDateTime = new DateTime(lastYearDateTime.Year, lastYearDateTime.Month, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -939,75 +839,529 @@ namespace DnsServerCore.Dns
                 monthlyStatCounter.Lock();
 
                 DateTime lastMonthDateTime = lastYearDateTime.AddMonths(month);
-                string label = lastMonthDateTime.ToLocalTime().ToString("MM/yyyy");
+                string label;
+
+                if (utcFormat)
+                    label = lastMonthDateTime.ToString("O", CultureInfo.InvariantCulture);
+                else
+                    label = lastMonthDateTime.ToLocalTime().ToString("MM/yyyy", CultureInfo.InvariantCulture);
+
+                labels[month] = label;
 
                 int days = DateTime.DaysInMonth(lastMonthDateTime.Year, lastMonthDateTime.Month);
 
                 for (int day = 0; day < days; day++) //days
                 {
                     StatCounter dailyStatCounter = LoadDailyStats(lastMonthDateTime.AddDays(day));
-                    monthlyStatCounter.Merge(dailyStatCounter);
+                    monthlyStatCounter.Merge(dailyStatCounter, true);
                 }
 
-                totalStatCounter.Merge(monthlyStatCounter);
+                totalStatCounter.Merge(monthlyStatCounter, true);
 
-                totalQueriesPerInterval.Add(new KeyValuePair<string, int>(label, monthlyStatCounter.TotalQueries));
-                totalNoErrorPerInterval.Add(new KeyValuePair<string, int>(label, monthlyStatCounter.TotalNoError));
-                totalServerFailurePerInterval.Add(new KeyValuePair<string, int>(label, monthlyStatCounter.TotalServerFailure));
-                totalNameErrorPerInterval.Add(new KeyValuePair<string, int>(label, monthlyStatCounter.TotalNameError));
-                totalRefusedPerInterval.Add(new KeyValuePair<string, int>(label, monthlyStatCounter.TotalRefused));
+                totalQueriesPerInterval[month] = monthlyStatCounter.TotalQueries;
 
-                totalAuthHitPerInterval.Add(new KeyValuePair<string, int>(label, monthlyStatCounter.TotalAuthoritative));
-                totalRecursionsPerInterval.Add(new KeyValuePair<string, int>(label, monthlyStatCounter.TotalRecursive));
-                totalCacheHitPerInterval.Add(new KeyValuePair<string, int>(label, monthlyStatCounter.TotalCached));
-                totalBlockedPerInterval.Add(new KeyValuePair<string, int>(label, monthlyStatCounter.TotalBlocked));
+                totalNoErrorPerInterval[month] = monthlyStatCounter.TotalNoError;
+                totalServerFailurePerInterval[month] = monthlyStatCounter.TotalServerFailure;
+                totalNxDomainPerInterval[month] = monthlyStatCounter.TotalNxDomain;
+                totalRefusedPerInterval[month] = monthlyStatCounter.TotalRefused;
 
-                totalClientsPerInterval.Add(new KeyValuePair<string, int>(label, monthlyStatCounter.TotalClients));
+                totalAuthHitPerInterval[month] = monthlyStatCounter.TotalAuthoritative;
+                totalRecursionsPerInterval[month] = monthlyStatCounter.TotalRecursive;
+                totalCacheHitPerInterval[month] = monthlyStatCounter.TotalCached;
+                totalBlockedPerInterval[month] = monthlyStatCounter.TotalBlocked;
+                totalDroppedPerInterval[month] = monthlyStatCounter.TotalDropped;
+
+                totalClientsPerInterval[month] = monthlyStatCounter.TotalClients;
             }
 
-            Dictionary<string, List<KeyValuePair<string, int>>> data = new Dictionary<string, List<KeyValuePair<string, int>>>();
-
+            DashboardStats.ChartData mainChartData = new DashboardStats.ChartData()
             {
-                List<KeyValuePair<string, int>> stats = new List<KeyValuePair<string, int>>(6);
+                Labels = labels,
+                DataSets =
+                [
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Total",
+                        Data = totalQueriesPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "No Error",
+                        Data = totalNoErrorPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Server Failure",
+                        Data = totalServerFailurePerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "NX Domain",
+                        Data = totalNxDomainPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Refused",
+                        Data = totalRefusedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Authoritative",
+                        Data = totalAuthHitPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Recursive",
+                        Data = totalRecursionsPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Cached",
+                        Data = totalCacheHitPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Blocked",
+                        Data = totalBlockedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Dropped",
+                        Data = totalDroppedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Clients",
+                        Data = totalClientsPerInterval
+                    }
+                ]
+            };
 
-                stats.Add(new KeyValuePair<string, int>("totalQueries", totalStatCounter.TotalQueries));
-                stats.Add(new KeyValuePair<string, int>("totalNoError", totalStatCounter.TotalNoError));
-                stats.Add(new KeyValuePair<string, int>("totalServerFailure", totalStatCounter.TotalServerFailure));
-                stats.Add(new KeyValuePair<string, int>("totalNameError", totalStatCounter.TotalNameError));
-                stats.Add(new KeyValuePair<string, int>("totalRefused", totalStatCounter.TotalRefused));
-
-                stats.Add(new KeyValuePair<string, int>("totalAuthoritative", totalStatCounter.TotalAuthoritative));
-                stats.Add(new KeyValuePair<string, int>("totalRecursive", totalStatCounter.TotalRecursive));
-                stats.Add(new KeyValuePair<string, int>("totalCached", totalStatCounter.TotalCached));
-                stats.Add(new KeyValuePair<string, int>("totalBlocked", totalStatCounter.TotalBlocked));
-
-                stats.Add(new KeyValuePair<string, int>("totalClients", totalStatCounter.TotalClients));
-
-                data.Add("stats", stats);
-            }
-
-            data.Add("totalQueriesPerInterval", totalQueriesPerInterval);
-            data.Add("totalNoErrorPerInterval", totalNoErrorPerInterval);
-            data.Add("totalServerFailurePerInterval", totalServerFailurePerInterval);
-            data.Add("totalNameErrorPerInterval", totalNameErrorPerInterval);
-            data.Add("totalRefusedPerInterval", totalRefusedPerInterval);
-
-            data.Add("totalAuthHitPerInterval", totalAuthHitPerInterval);
-            data.Add("totalRecursionsPerInterval", totalRecursionsPerInterval);
-            data.Add("totalCacheHitPerInterval", totalCacheHitPerInterval);
-            data.Add("totalBlockedPerInterval", totalBlockedPerInterval);
-
-            data.Add("totalClientsPerInterval", totalClientsPerInterval);
-
-            data.Add("topDomains", totalStatCounter.GetTopDomains(10));
-            data.Add("topBlockedDomains", totalStatCounter.GetTopBlockedDomains(10));
-            data.Add("topClients", totalStatCounter.GetTopClients(10));
-            data.Add("queryTypes", totalStatCounter.GetTopQueryTypes(5));
-
-            return data;
+            return new DashboardStats()
+            {
+                Stats = totalStatCounter.GetStatsData(),
+                MainChartData = mainChartData,
+                QueryResponseChartData = totalStatCounter.GetQueryResponseChartData(),
+                QueryTypeChartData = totalStatCounter.GetTopQueryTypesChartData(),
+                ProtocolTypeChartData = totalStatCounter.GetTopProtocolTypesChartData(),
+                TopClients = totalStatCounter.GetTopClientStats(10),
+                TopDomains = totalStatCounter.GetTopDomainStats(10),
+                TopBlockedDomains = totalStatCounter.GetTopBlockedDomainStats(10)
+            };
         }
 
-        public List<KeyValuePair<string, int>> GetLastHourTopStats(TopStatsType type, int limit)
+        public DashboardStats GetMinuteWiseStats(DateTime startDate, DateTime endDate, bool utcFormat)
+        {
+            return GetMinuteWiseStats(startDate, Convert.ToInt32((endDate - startDate).TotalMinutes) + 1, utcFormat);
+        }
+
+        public DashboardStats GetMinuteWiseStats(DateTime startDate, int minutes, bool utcFormat)
+        {
+            startDate = startDate.AddMinutes(-1);
+
+            StatCounter totalStatCounter = new StatCounter();
+            totalStatCounter.Lock();
+
+            string[] labels = new string[minutes];
+
+            long[] totalQueriesPerInterval = new long[minutes];
+            long[] totalNoErrorPerInterval = new long[minutes];
+            long[] totalServerFailurePerInterval = new long[minutes];
+            long[] totalNxDomainPerInterval = new long[minutes];
+            long[] totalRefusedPerInterval = new long[minutes];
+
+            long[] totalAuthHitPerInterval = new long[minutes];
+            long[] totalRecursionsPerInterval = new long[minutes];
+            long[] totalCacheHitPerInterval = new long[minutes];
+            long[] totalBlockedPerInterval = new long[minutes];
+            long[] totalDroppedPerInterval = new long[minutes];
+
+            long[] totalClientsPerInterval = new long[minutes];
+
+            for (int minute = 0; minute < minutes; minute++)
+            {
+                DateTime lastDateTime = startDate.AddMinutes(minute);
+
+                HourlyStats hourlyStats = LoadHourlyStats(lastDateTime, ifNotExistsReturnEmptyHourlyStats: true);
+                if (hourlyStats.MinuteStats is null)
+                    hourlyStats = LoadHourlyStats(lastDateTime, forceReload: true);
+
+                StatCounter minuteStatCounter = hourlyStats.MinuteStats[lastDateTime.Minute];
+
+                string label;
+
+                if (utcFormat)
+                    label = lastDateTime.AddMinutes(1).ToString("O", CultureInfo.InvariantCulture);
+                else
+                    label = lastDateTime.AddMinutes(1).ToLocalTime().ToString("MM/dd HH:mm", CultureInfo.InvariantCulture);
+
+                labels[minute] = label;
+
+                totalStatCounter.Merge(minuteStatCounter);
+
+                totalQueriesPerInterval[minute] = minuteStatCounter.TotalQueries;
+
+                totalNoErrorPerInterval[minute] = minuteStatCounter.TotalNoError;
+                totalServerFailurePerInterval[minute] = minuteStatCounter.TotalServerFailure;
+                totalNxDomainPerInterval[minute] = minuteStatCounter.TotalNxDomain;
+                totalRefusedPerInterval[minute] = minuteStatCounter.TotalRefused;
+
+                totalAuthHitPerInterval[minute] = minuteStatCounter.TotalAuthoritative;
+                totalRecursionsPerInterval[minute] = minuteStatCounter.TotalRecursive;
+                totalCacheHitPerInterval[minute] = minuteStatCounter.TotalCached;
+                totalBlockedPerInterval[minute] = minuteStatCounter.TotalBlocked;
+                totalDroppedPerInterval[minute] = minuteStatCounter.TotalDropped;
+
+                totalClientsPerInterval[minute] = minuteStatCounter.TotalClients;
+            }
+
+            DashboardStats.ChartData mainChartData = new DashboardStats.ChartData()
+            {
+                Labels = labels,
+                DataSets =
+                [
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Total",
+                        Data = totalQueriesPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "No Error",
+                        Data = totalNoErrorPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Server Failure",
+                        Data = totalServerFailurePerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "NX Domain",
+                        Data = totalNxDomainPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Refused",
+                        Data = totalRefusedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Authoritative",
+                        Data = totalAuthHitPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Recursive",
+                        Data = totalRecursionsPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Cached",
+                        Data = totalCacheHitPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Blocked",
+                        Data = totalBlockedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Dropped",
+                        Data = totalDroppedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Clients",
+                        Data = totalClientsPerInterval
+                    }
+                ]
+            };
+
+            return new DashboardStats()
+            {
+                Stats = totalStatCounter.GetStatsData(),
+                MainChartData = mainChartData,
+                QueryResponseChartData = totalStatCounter.GetQueryResponseChartData(),
+                QueryTypeChartData = totalStatCounter.GetTopQueryTypesChartData(),
+                ProtocolTypeChartData = totalStatCounter.GetTopProtocolTypesChartData(),
+                TopClients = totalStatCounter.GetTopClientStats(10),
+                TopDomains = totalStatCounter.GetTopDomainStats(10),
+                TopBlockedDomains = totalStatCounter.GetTopBlockedDomainStats(10)
+            };
+        }
+
+        public DashboardStats GetHourWiseStats(DateTime startDate, DateTime endDate, bool utcFormat)
+        {
+            return GetHourWiseStats(startDate, Convert.ToInt32((endDate - startDate).TotalHours) + 1, utcFormat);
+        }
+
+        public DashboardStats GetHourWiseStats(DateTime startDate, int hours, bool utcFormat)
+        {
+            startDate = new DateTime(startDate.Year, startDate.Month, startDate.Day, startDate.Hour, 0, 0, 0, DateTimeKind.Utc);
+
+            StatCounter totalStatCounter = new StatCounter();
+            totalStatCounter.Lock();
+
+            string[] labels = new string[hours];
+
+            long[] totalQueriesPerInterval = new long[hours];
+            long[] totalNoErrorPerInterval = new long[hours];
+            long[] totalServerFailurePerInterval = new long[hours];
+            long[] totalNxDomainPerInterval = new long[hours];
+            long[] totalRefusedPerInterval = new long[hours];
+
+            long[] totalAuthHitPerInterval = new long[hours];
+            long[] totalRecursionsPerInterval = new long[hours];
+            long[] totalCacheHitPerInterval = new long[hours];
+            long[] totalBlockedPerInterval = new long[hours];
+            long[] totalDroppedPerInterval = new long[hours];
+
+            long[] totalClientsPerInterval = new long[hours];
+
+            for (int hour = 0; hour < hours; hour++)
+            {
+                DateTime lastDateTime = startDate.AddHours(hour);
+                string label;
+
+                if (utcFormat)
+                    label = lastDateTime.AddHours(1).ToString("O", CultureInfo.InvariantCulture);
+                else
+                    label = lastDateTime.AddHours(1).ToLocalTime().ToString("MM/dd HH", CultureInfo.InvariantCulture) + ":00";
+
+                labels[hour] = label;
+
+                HourlyStats hourlyStats = LoadHourlyStats(lastDateTime, ifNotExistsReturnEmptyHourlyStats: true);
+                StatCounter hourlyStatCounter = hourlyStats.HourStat;
+
+                totalStatCounter.Merge(hourlyStatCounter);
+
+                totalQueriesPerInterval[hour] = hourlyStatCounter.TotalQueries;
+
+                totalNoErrorPerInterval[hour] = hourlyStatCounter.TotalNoError;
+                totalServerFailurePerInterval[hour] = hourlyStatCounter.TotalServerFailure;
+                totalNxDomainPerInterval[hour] = hourlyStatCounter.TotalNxDomain;
+                totalRefusedPerInterval[hour] = hourlyStatCounter.TotalRefused;
+
+                totalAuthHitPerInterval[hour] = hourlyStatCounter.TotalAuthoritative;
+                totalRecursionsPerInterval[hour] = hourlyStatCounter.TotalRecursive;
+                totalCacheHitPerInterval[hour] = hourlyStatCounter.TotalCached;
+                totalBlockedPerInterval[hour] = hourlyStatCounter.TotalBlocked;
+                totalDroppedPerInterval[hour] = hourlyStatCounter.TotalDropped;
+
+                totalClientsPerInterval[hour] = hourlyStatCounter.TotalClients;
+            }
+
+            DashboardStats.ChartData mainChartData = new DashboardStats.ChartData()
+            {
+                Labels = labels,
+                DataSets =
+                [
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Total",
+                        Data = totalQueriesPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "No Error",
+                        Data = totalNoErrorPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Server Failure",
+                        Data = totalServerFailurePerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "NX Domain",
+                        Data = totalNxDomainPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Refused",
+                        Data = totalRefusedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Authoritative",
+                        Data = totalAuthHitPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Recursive",
+                        Data = totalRecursionsPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Cached",
+                        Data = totalCacheHitPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Blocked",
+                        Data = totalBlockedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Dropped",
+                        Data = totalDroppedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Clients",
+                        Data = totalClientsPerInterval
+                    }
+                ]
+            };
+
+            return new DashboardStats()
+            {
+                Stats = totalStatCounter.GetStatsData(),
+                MainChartData = mainChartData,
+                QueryResponseChartData = totalStatCounter.GetQueryResponseChartData(),
+                QueryTypeChartData = totalStatCounter.GetTopQueryTypesChartData(),
+                ProtocolTypeChartData = totalStatCounter.GetTopProtocolTypesChartData(),
+                TopClients = totalStatCounter.GetTopClientStats(10),
+                TopDomains = totalStatCounter.GetTopDomainStats(10),
+                TopBlockedDomains = totalStatCounter.GetTopBlockedDomainStats(10)
+            };
+        }
+
+        public DashboardStats GetDayWiseStats(DateTime startDate, DateTime endDate, bool utcFormat)
+        {
+            return GetDayWiseStats(startDate, Convert.ToInt32((endDate - startDate).TotalDays) + 1, utcFormat);
+        }
+
+        public DashboardStats GetDayWiseStats(DateTime startDate, int days, bool utcFormat)
+        {
+            StatCounter totalStatCounter = new StatCounter();
+            totalStatCounter.Lock();
+
+            string[] labels = new string[days];
+
+            long[] totalQueriesPerInterval = new long[days];
+            long[] totalNoErrorPerInterval = new long[days];
+            long[] totalServerFailurePerInterval = new long[days];
+            long[] totalNxDomainPerInterval = new long[days];
+            long[] totalRefusedPerInterval = new long[days];
+
+            long[] totalAuthHitPerInterval = new long[days];
+            long[] totalRecursionsPerInterval = new long[days];
+            long[] totalCacheHitPerInterval = new long[days];
+            long[] totalBlockedPerInterval = new long[days];
+            long[] totalDroppedPerInterval = new long[days];
+
+            long[] totalClientsPerInterval = new long[days];
+
+            for (int day = 0; day < days; day++) //days
+            {
+                DateTime lastDayDateTime = startDate.AddDays(day);
+                string label;
+
+                if (utcFormat)
+                    label = lastDayDateTime.ToString("O", CultureInfo.InvariantCulture);
+                else
+                    label = lastDayDateTime.ToLocalTime().ToString("MM/dd", CultureInfo.InvariantCulture);
+
+                labels[day] = label;
+
+                StatCounter dailyStatCounter = LoadDailyStats(lastDayDateTime);
+                totalStatCounter.Merge(dailyStatCounter, true);
+
+                totalQueriesPerInterval[day] = dailyStatCounter.TotalQueries;
+
+                totalNoErrorPerInterval[day] = dailyStatCounter.TotalNoError;
+                totalServerFailurePerInterval[day] = dailyStatCounter.TotalServerFailure;
+                totalNxDomainPerInterval[day] = dailyStatCounter.TotalNxDomain;
+                totalRefusedPerInterval[day] = dailyStatCounter.TotalRefused;
+
+                totalAuthHitPerInterval[day] = dailyStatCounter.TotalAuthoritative;
+                totalRecursionsPerInterval[day] = dailyStatCounter.TotalRecursive;
+                totalCacheHitPerInterval[day] = dailyStatCounter.TotalCached;
+                totalBlockedPerInterval[day] = dailyStatCounter.TotalBlocked;
+                totalDroppedPerInterval[day] = dailyStatCounter.TotalDropped;
+
+                totalClientsPerInterval[day] = dailyStatCounter.TotalClients;
+            }
+
+            DashboardStats.ChartData mainChartData = new DashboardStats.ChartData()
+            {
+                Labels = labels,
+                DataSets =
+                [
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Total",
+                        Data = totalQueriesPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "No Error",
+                        Data = totalNoErrorPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Server Failure",
+                        Data = totalServerFailurePerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "NX Domain",
+                        Data = totalNxDomainPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Refused",
+                        Data = totalRefusedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Authoritative",
+                        Data = totalAuthHitPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Recursive",
+                        Data = totalRecursionsPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Cached",
+                        Data = totalCacheHitPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Blocked",
+                        Data = totalBlockedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Dropped",
+                        Data = totalDroppedPerInterval
+                    },
+                    new DashboardStats.DataSet()
+                    {
+                        Label = "Clients",
+                        Data = totalClientsPerInterval
+                    }
+                ]
+            };
+
+            return new DashboardStats()
+            {
+                Stats = totalStatCounter.GetStatsData(),
+                MainChartData = mainChartData,
+                QueryResponseChartData = totalStatCounter.GetQueryResponseChartData(),
+                QueryTypeChartData = totalStatCounter.GetTopQueryTypesChartData(),
+                ProtocolTypeChartData = totalStatCounter.GetTopProtocolTypesChartData(),
+                TopClients = totalStatCounter.GetTopClientStats(10),
+                TopDomains = totalStatCounter.GetTopDomainStats(10),
+                TopBlockedDomains = totalStatCounter.GetTopBlockedDomainStats(10)
+            };
+        }
+
+        public DashboardStats GetLastHourTopStats(DashboardTopStatsType type, int limit)
         {
             StatCounter totalStatCounter = new StatCounter();
             totalStatCounter.Lock();
@@ -1026,119 +1380,45 @@ namespace DnsServerCore.Dns
 
             switch (type)
             {
-                case TopStatsType.TopDomains:
-                    return totalStatCounter.GetTopDomains(limit);
+                case DashboardTopStatsType.TopClients:
+                    return new DashboardStats()
+                    {
+                        TopClients = totalStatCounter.GetTopClientStats(limit),
+                    };
 
-                case TopStatsType.TopBlockedDomains:
-                    return totalStatCounter.GetTopBlockedDomains(limit);
+                case DashboardTopStatsType.TopDomains:
+                    return new DashboardStats()
+                    {
+                        TopDomains = totalStatCounter.GetTopDomainStats(limit),
+                    };
 
-                case TopStatsType.TopClients:
-                    return totalStatCounter.GetTopClients(limit);
+                case DashboardTopStatsType.TopBlockedDomains:
+                    return new DashboardStats()
+                    {
+                        TopBlockedDomains = totalStatCounter.GetTopBlockedDomainStats(limit)
+                    };
 
                 default:
                     throw new NotSupportedException();
             }
         }
 
-        public List<KeyValuePair<string, int>> GetLastDayTopStats(TopStatsType type, int limit)
+        public DashboardStats GetLastDayTopStats(DashboardTopStatsType type, int limit)
         {
-            StatCounter totalStatCounter = new StatCounter();
-            totalStatCounter.Lock();
-
-            DateTime lastDayDateTime = DateTime.UtcNow.AddHours(-24);
-            lastDayDateTime = new DateTime(lastDayDateTime.Year, lastDayDateTime.Month, lastDayDateTime.Day, lastDayDateTime.Hour, 0, 0, DateTimeKind.Utc);
-
-            for (int hour = 0; hour < 24; hour++)
-            {
-                DateTime lastDateTime = lastDayDateTime.AddHours(hour);
-
-                HourlyStats hourlyStats = LoadHourlyStats(lastDateTime);
-                StatCounter hourlyStatCounter = hourlyStats.HourStat;
-
-                totalStatCounter.Merge(hourlyStatCounter);
-            }
-
-            switch (type)
-            {
-                case TopStatsType.TopDomains:
-                    return totalStatCounter.GetTopDomains(limit);
-
-                case TopStatsType.TopBlockedDomains:
-                    return totalStatCounter.GetTopBlockedDomains(limit);
-
-                case TopStatsType.TopClients:
-                    return totalStatCounter.GetTopClients(limit);
-
-                default:
-                    throw new NotSupportedException();
-            }
+            return GetHourWiseTopStats(DateTime.UtcNow.AddHours(-24), 24, type, limit);
         }
 
-        public List<KeyValuePair<string, int>> GetLastWeekTopStats(TopStatsType type, int limit)
+        public DashboardStats GetLastWeekTopStats(DashboardTopStatsType type, int limit)
         {
-            StatCounter totalStatCounter = new StatCounter();
-            totalStatCounter.Lock();
-
-            DateTime lastWeekDateTime = DateTime.UtcNow.AddDays(-7);
-            lastWeekDateTime = new DateTime(lastWeekDateTime.Year, lastWeekDateTime.Month, lastWeekDateTime.Day, 0, 0, 0, DateTimeKind.Utc);
-
-            for (int day = 0; day < 7; day++) //days
-            {
-                DateTime lastDayDateTime = lastWeekDateTime.AddDays(day);
-
-                StatCounter dailyStatCounter = LoadDailyStats(lastDayDateTime);
-                totalStatCounter.Merge(dailyStatCounter);
-            }
-
-            switch (type)
-            {
-                case TopStatsType.TopDomains:
-                    return totalStatCounter.GetTopDomains(limit);
-
-                case TopStatsType.TopBlockedDomains:
-                    return totalStatCounter.GetTopBlockedDomains(limit);
-
-                case TopStatsType.TopClients:
-                    return totalStatCounter.GetTopClients(limit);
-
-                default:
-                    throw new NotSupportedException();
-            }
+            return GetDayWiseTopStats(DateTime.UtcNow.AddDays(-7).Date, 7, type, limit);
         }
 
-        public List<KeyValuePair<string, int>> GetLastMonthTopStats(TopStatsType type, int limit)
+        public DashboardStats GetLastMonthTopStats(DashboardTopStatsType type, int limit)
         {
-            StatCounter totalStatCounter = new StatCounter();
-            totalStatCounter.Lock();
-
-            DateTime lastMonthDateTime = DateTime.UtcNow.AddDays(-31);
-            lastMonthDateTime = new DateTime(lastMonthDateTime.Year, lastMonthDateTime.Month, lastMonthDateTime.Day, 0, 0, 0, DateTimeKind.Utc);
-
-            for (int day = 0; day < 31; day++) //days
-            {
-                DateTime lastDayDateTime = lastMonthDateTime.AddDays(day);
-
-                StatCounter dailyStatCounter = LoadDailyStats(lastDayDateTime);
-                totalStatCounter.Merge(dailyStatCounter);
-            }
-
-            switch (type)
-            {
-                case TopStatsType.TopDomains:
-                    return totalStatCounter.GetTopDomains(limit);
-
-                case TopStatsType.TopBlockedDomains:
-                    return totalStatCounter.GetTopBlockedDomains(limit);
-
-                case TopStatsType.TopClients:
-                    return totalStatCounter.GetTopClients(limit);
-
-                default:
-                    throw new NotSupportedException();
-            }
+            return GetDayWiseTopStats(DateTime.UtcNow.AddDays(-31).Date, 31, type, limit);
         }
 
-        public List<KeyValuePair<string, int>> GetLastYearTopStats(TopStatsType type, int limit)
+        public DashboardStats GetLastYearTopStats(DashboardTopStatsType type, int limit)
         {
             StatCounter totalStatCounter = new StatCounter();
             totalStatCounter.Lock();
@@ -1152,53 +1432,273 @@ namespace DnsServerCore.Dns
                 monthlyStatCounter.Lock();
 
                 DateTime lastMonthDateTime = lastYearDateTime.AddMonths(month);
-                string label = lastMonthDateTime.ToLocalTime().ToString("MM/yyyy");
 
                 int days = DateTime.DaysInMonth(lastMonthDateTime.Year, lastMonthDateTime.Month);
 
                 for (int day = 0; day < days; day++) //days
                 {
                     StatCounter dailyStatCounter = LoadDailyStats(lastMonthDateTime.AddDays(day));
-                    monthlyStatCounter.Merge(dailyStatCounter);
+                    monthlyStatCounter.Merge(dailyStatCounter, true);
                 }
 
-                totalStatCounter.Merge(monthlyStatCounter);
+                totalStatCounter.Merge(monthlyStatCounter, true);
             }
 
             switch (type)
             {
-                case TopStatsType.TopDomains:
-                    return totalStatCounter.GetTopDomains(limit);
+                case DashboardTopStatsType.TopClients:
+                    return new DashboardStats()
+                    {
+                        TopClients = totalStatCounter.GetTopClientStats(limit),
+                    };
 
-                case TopStatsType.TopBlockedDomains:
-                    return totalStatCounter.GetTopBlockedDomains(limit);
+                case DashboardTopStatsType.TopDomains:
+                    return new DashboardStats()
+                    {
+                        TopDomains = totalStatCounter.GetTopDomainStats(limit),
+                    };
 
-                case TopStatsType.TopClients:
-                    return totalStatCounter.GetTopClients(limit);
+                case DashboardTopStatsType.TopBlockedDomains:
+                    return new DashboardStats()
+                    {
+                        TopBlockedDomains = totalStatCounter.GetTopBlockedDomainStats(limit)
+                    };
 
                 default:
                     throw new NotSupportedException();
             }
         }
 
-        public List<KeyValuePair<DnsQuestionRecord, int>> GetLastHourEligibleQueries(int minimumHitsPerHour)
+        public DashboardStats GetMinuteWiseTopStats(DateTime startDate, DateTime endDate, DashboardTopStatsType type, int limit)
+        {
+            return GetMinuteWiseTopStats(startDate, Convert.ToInt32((endDate - startDate).TotalMinutes) + 1, type, limit);
+        }
+
+        public DashboardStats GetMinuteWiseTopStats(DateTime startDate, int minutes, DashboardTopStatsType type, int limit)
+        {
+            startDate = startDate.AddMinutes(-1);
+
+            StatCounter totalStatCounter = new StatCounter();
+            totalStatCounter.Lock();
+
+            for (int minute = 0; minute < minutes; minute++)
+            {
+                DateTime lastDateTime = startDate.AddMinutes(minute);
+
+                HourlyStats hourlyStats = LoadHourlyStats(lastDateTime, ifNotExistsReturnEmptyHourlyStats: true);
+                if (hourlyStats.MinuteStats is null)
+                    hourlyStats = LoadHourlyStats(lastDateTime, forceReload: true);
+
+                StatCounter minuteStatCounter = hourlyStats.MinuteStats[lastDateTime.Minute];
+
+                totalStatCounter.Merge(minuteStatCounter);
+            }
+
+            switch (type)
+            {
+                case DashboardTopStatsType.TopClients:
+                    return new DashboardStats()
+                    {
+                        TopClients = totalStatCounter.GetTopClientStats(limit),
+                    };
+
+                case DashboardTopStatsType.TopDomains:
+                    return new DashboardStats()
+                    {
+                        TopDomains = totalStatCounter.GetTopDomainStats(limit),
+                    };
+
+                case DashboardTopStatsType.TopBlockedDomains:
+                    return new DashboardStats()
+                    {
+                        TopBlockedDomains = totalStatCounter.GetTopBlockedDomainStats(limit)
+                    };
+
+                default:
+                    throw new NotSupportedException();
+            }
+        }
+
+        public DashboardStats GetHourWiseTopStats(DateTime startDate, DateTime endDate, DashboardTopStatsType type, int limit)
+        {
+            return GetHourWiseTopStats(startDate, Convert.ToInt32((endDate - startDate).TotalHours) + 1, type, limit);
+        }
+
+        public DashboardStats GetHourWiseTopStats(DateTime startDate, int hours, DashboardTopStatsType type, int limit)
+        {
+            startDate = new DateTime(startDate.Year, startDate.Month, startDate.Day, startDate.Hour, 0, 0, 0, DateTimeKind.Utc);
+
+            StatCounter totalStatCounter = new StatCounter();
+            totalStatCounter.Lock();
+
+            for (int hour = 0; hour < hours; hour++)
+            {
+                DateTime lastDateTime = startDate.AddHours(hour);
+
+                HourlyStats hourlyStats = LoadHourlyStats(lastDateTime, ifNotExistsReturnEmptyHourlyStats: true);
+                StatCounter hourlyStatCounter = hourlyStats.HourStat;
+
+                totalStatCounter.Merge(hourlyStatCounter);
+            }
+
+            switch (type)
+            {
+                case DashboardTopStatsType.TopClients:
+                    return new DashboardStats()
+                    {
+                        TopClients = totalStatCounter.GetTopClientStats(limit),
+                    };
+
+                case DashboardTopStatsType.TopDomains:
+                    return new DashboardStats()
+                    {
+                        TopDomains = totalStatCounter.GetTopDomainStats(limit),
+                    };
+
+                case DashboardTopStatsType.TopBlockedDomains:
+                    return new DashboardStats()
+                    {
+                        TopBlockedDomains = totalStatCounter.GetTopBlockedDomainStats(limit)
+                    };
+
+                default:
+                    throw new NotSupportedException();
+            }
+        }
+
+        public DashboardStats GetDayWiseTopStats(DateTime startDate, DateTime endDate, DashboardTopStatsType type, int limit)
+        {
+            return GetDayWiseTopStats(startDate, Convert.ToInt32((endDate - startDate).TotalDays) + 1, type, limit);
+        }
+
+        public DashboardStats GetDayWiseTopStats(DateTime startDate, int days, DashboardTopStatsType type, int limit)
         {
             StatCounter totalStatCounter = new StatCounter();
             totalStatCounter.Lock();
 
-            DateTime lastHourDateTime = DateTime.UtcNow.AddMinutes(-60);
+            for (int day = 0; day < days; day++) //days
+            {
+                DateTime lastDayDateTime = startDate.AddDays(day);
+
+                StatCounter dailyStatCounter = LoadDailyStats(lastDayDateTime);
+                totalStatCounter.Merge(dailyStatCounter, true);
+            }
+
+            switch (type)
+            {
+                case DashboardTopStatsType.TopClients:
+                    return new DashboardStats()
+                    {
+                        TopClients = totalStatCounter.GetTopClientStats(limit),
+                    };
+
+                case DashboardTopStatsType.TopDomains:
+                    return new DashboardStats()
+                    {
+                        TopDomains = totalStatCounter.GetTopDomainStats(limit),
+                    };
+
+                case DashboardTopStatsType.TopBlockedDomains:
+                    return new DashboardStats()
+                    {
+                        TopBlockedDomains = totalStatCounter.GetTopBlockedDomainStats(limit)
+                    };
+
+                default:
+                    throw new NotSupportedException();
+            }
+        }
+
+        public Dictionary<NetworkAddress, ValueTuple<long, long>> GetLatestClientSubnetStats(int minutes, IEnumerable<int> ipv4Prefixes, IEnumerable<int> ipv6Prefixes)
+        {
+            StatCounter totalStatCounter = new StatCounter();
+            totalStatCounter.Lock();
+
+            DateTime lastHourDateTime = DateTime.UtcNow.AddMinutes(1 - minutes);
             lastHourDateTime = new DateTime(lastHourDateTime.Year, lastHourDateTime.Month, lastHourDateTime.Day, lastHourDateTime.Hour, lastHourDateTime.Minute, 0, DateTimeKind.Utc);
 
-            for (int minute = 0; minute < 60; minute++)
+            for (int minute = 0; minute < minutes; minute++)
             {
                 DateTime lastDateTime = lastHourDateTime.AddMinutes(minute);
 
-                StatCounter statCounter = _lastHourStatCountersCopy[lastDateTime.Minute];
-                if ((statCounter != null) && statCounter.IsLocked)
-                    totalStatCounter.Merge(statCounter);
+                StatCounter statCounter = _lastHourStatCounters[lastDateTime.Minute];
+                if (statCounter is not null)
+                    totalStatCounter.Merge(statCounter, false, true);
             }
 
-            return totalStatCounter.GetEligibleQueries(minimumHitsPerHour);
+            return totalStatCounter.GetClientSubnetStats(ipv4Prefixes, ipv6Prefixes);
+        }
+
+        #endregion
+
+        #region properties
+
+        public long TotalQueries
+        { get { return _totalQueries; } }
+
+        public long TotalNoError
+        { get { return _totalNoError; } }
+
+        public long TotalServerFailure
+        { get { return _totalServerFailure; } }
+
+        public long TotalNxDomain
+        { get { return _totalNxDomain; } }
+
+        public long TotalRefused
+        { get { return _totalRefused; } }
+
+        public long TotalAuthoritative
+        { get { return _totalAuthoritative; } }
+
+        public long TotalRecursive
+        { get { return _totalRecursive; } }
+
+        public long TotalCached
+        { get { return _totalCached; } }
+
+        public long TotalBlocked
+        { get { return _totalBlocked; } }
+
+        public long TotalDropped
+        { get { return _totalDropped; } }
+
+        public long TotalClients
+        { get { return _uniqueClients.Count; } }
+
+        public bool EnableInMemoryStats
+        {
+            get { return _enableInMemoryStats; }
+            set
+            {
+                if (_enableInMemoryStats != value)
+                {
+                    _enableInMemoryStats = value;
+
+                    if (_enableInMemoryStats)
+                    {
+                        _hourlyStatsCache = new ConcurrentDictionary<DateTime, HourlyStats>(1, 1);
+                        _dailyStatsCache = new ConcurrentDictionary<DateTime, StatCounter>(1, 1);
+                    }
+                }
+            }
+        }
+
+        public int MaxStatFileDays
+        {
+            get { return _maxStatFileDays; }
+            set
+            {
+                if (value < 0)
+                    throw new ArgumentOutOfRangeException(nameof(MaxStatFileDays), "MaxStatFileDays must be greater than or equal to 0.");
+
+                _maxStatFileDays = value;
+
+                if (_maxStatFileDays == 0)
+                    _statsCleanupTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                else
+                    _statsCleanupTimer.Change(STATS_CLEANUP_TIMER_INITIAL_INTERVAL, STATS_CLEANUP_TIMER_PERIODIC_INTERVAL);
+            }
         }
 
         #endregion
@@ -1207,8 +1707,12 @@ namespace DnsServerCore.Dns
         {
             #region variables
 
+            public readonly static HourlyStats Empty = new HourlyStats();
+
             readonly StatCounter _hourStat; //calculated value
-            readonly StatCounter[] _minuteStats = new StatCounter[60];
+            StatCounter[] _minuteStats = new StatCounter[60];
+
+            bool _truncated;
 
             #endregion
 
@@ -1218,11 +1722,17 @@ namespace DnsServerCore.Dns
             {
                 _hourStat = new StatCounter();
                 _hourStat.Lock();
+
+                for (int i = 0; i < _minuteStats.Length; i++)
+                {
+                    _minuteStats[i] = new StatCounter();
+                    _minuteStats[i].Lock();
+                }
             }
 
             public HourlyStats(BinaryReader bR)
             {
-                if (Encoding.ASCII.GetString(bR.ReadBytes(2)) != "HS") //format
+                if (Encoding.ASCII.GetString(bR.BaseStream.ReadExactly(2)) != "HS") //format
                     throw new InvalidDataException("HourlyStats format is invalid.");
 
                 byte version = bR.ReadByte();
@@ -1251,11 +1761,45 @@ namespace DnsServerCore.Dns
 
             public void UpdateStat(DateTime dateTime, StatCounter minuteStat)
             {
+                if (_truncated)
+                    throw new InvalidOperationException();
+
+                if (ReferenceEquals(this, Empty))
+                    return;
+
                 if (!minuteStat.IsLocked)
                     throw new DnsServerException("StatCounter must be locked.");
 
                 _hourStat.Merge(minuteStat);
                 _minuteStats[dateTime.Minute] = minuteStat;
+            }
+
+            public void UnloadMinuteStats()
+            {
+                if (ReferenceEquals(this, Empty))
+                    return;
+
+                _minuteStats = null;
+            }
+
+            public bool Truncate(int limit)
+            {
+                if (_truncated)
+                    return false;
+
+                if (_hourStat.Truncate(limit))
+                    _truncated = true;
+
+                if (_minuteStats is not null)
+                {
+                    foreach (StatCounter minuteStat in _minuteStats)
+                    {
+                        if (minuteStat.Truncate(limit))
+                            _truncated = true;
+                    }
+                }
+
+                return _truncated;
             }
 
             public void WriteTo(BinaryWriter bW)
@@ -1283,9 +1827,10 @@ namespace DnsServerCore.Dns
             { get { return _hourStat; } }
 
             public StatCounter[] MinuteStats
-            {
-                get { return _minuteStats; }
-            }
+            { get { return _minuteStats; } }
+
+            public bool Truncated
+            { get { return _truncated; } }
 
             #endregion
         }
@@ -1294,35 +1839,49 @@ namespace DnsServerCore.Dns
         {
             #region variables
 
+            public readonly static StatCounter Empty = new StatCounter() { _locked = true };
+
             volatile bool _locked;
 
-            int _totalQueries;
-            int _totalNoError;
-            int _totalServerFailure;
-            int _totalNameError;
-            int _totalRefused;
+            long _totalQueries;
+            long _totalNoError;
+            long _totalServerFailure;
+            long _totalNxDomain;
+            long _totalRefused;
 
-            int _totalAuthoritative;
-            int _totalRecursive;
-            int _totalCached;
-            int _totalBlocked;
+            long _totalAuthoritative;
+            long _totalRecursive;
+            long _totalCached;
+            long _totalBlocked;
+            long _totalDropped;
 
-            readonly ConcurrentDictionary<string, Counter> _queryDomains = new ConcurrentDictionary<string, Counter>();
-            readonly ConcurrentDictionary<string, Counter> _queryBlockedDomains = new ConcurrentDictionary<string, Counter>();
-            readonly ConcurrentDictionary<DnsResourceRecordType, Counter> _queryTypes = new ConcurrentDictionary<DnsResourceRecordType, Counter>();
-            readonly ConcurrentDictionary<IPAddress, Counter> _clientIpAddresses = new ConcurrentDictionary<IPAddress, Counter>();
-            readonly ConcurrentDictionary<DnsQuestionRecord, Counter> _queries = new ConcurrentDictionary<DnsQuestionRecord, Counter>();
+            long _totalClients;
+
+            ConcurrentDictionary<string, Counter> _queryDomains; //top domains
+            ConcurrentDictionary<string, Counter> _queryBlockedDomains; //top blocked domains
+            ConcurrentDictionary<DnsResourceRecordType, Counter> _queryTypes; //query type chart
+            readonly ConcurrentDictionary<DnsTransportProtocol, Counter> _protocolTypes; //protocol type chart
+            ConcurrentDictionary<IPAddress, (Counter, Counter)> _clientIpAddressesUdpTcp; //top clients
+
+            bool _truncationFoundDuringMerge;
+            long _totalClientsDailyStatsSummation;
 
             #endregion
 
             #region constructor
 
             public StatCounter()
-            { }
+            {
+                _queryDomains = new ConcurrentDictionary<string, Counter>(1, 10);
+                _queryBlockedDomains = new ConcurrentDictionary<string, Counter>(1, 10);
+                _queryTypes = new ConcurrentDictionary<DnsResourceRecordType, Counter>(1, 10);
+                _protocolTypes = new ConcurrentDictionary<DnsTransportProtocol, Counter>(1, 2);
+                _clientIpAddressesUdpTcp = new ConcurrentDictionary<IPAddress, (Counter, Counter)>(1, 10);
+            }
 
             public StatCounter(BinaryReader bR)
             {
-                if (Encoding.ASCII.GetString(bR.ReadBytes(2)) != "SC") //format
+                if (Encoding.ASCII.GetString(bR.BaseStream.ReadExactly(2)) != "SC") //format
                     throw new InvalidDataException("StatCounter format is invalid.");
 
                 byte version = bR.ReadByte();
@@ -1331,10 +1890,13 @@ namespace DnsServerCore.Dns
                     case 1:
                     case 2:
                     case 3:
+                    case 4:
+                    case 5:
+                    case 6:
                         _totalQueries = bR.ReadInt32();
                         _totalNoError = bR.ReadInt32();
                         _totalServerFailure = bR.ReadInt32();
-                        _totalNameError = bR.ReadInt32();
+                        _totalNxDomain = bR.ReadInt32();
                         _totalRefused = bR.ReadInt32();
 
                         if (version >= 3)
@@ -1352,29 +1914,164 @@ namespace DnsServerCore.Dns
                                 _totalCached = bR.ReadInt32();
                         }
 
+                        if (version >= 6)
+                            _totalClients = bR.ReadInt32();
+
                         {
                             int count = bR.ReadInt32();
+                            _queryDomains = new ConcurrentDictionary<string, Counter>(1, count);
+
                             for (int i = 0; i < count; i++)
-                                _queryDomains.TryAdd(bR.ReadShortString(), new Counter(bR.ReadInt32()));
+                                _queryDomains.TryAdd(bR.BaseStream.ReadShortString(), new Counter(bR.ReadInt32()));
                         }
 
                         {
                             int count = bR.ReadInt32();
+                            _queryBlockedDomains = new ConcurrentDictionary<string, Counter>(1, count);
+
                             for (int i = 0; i < count; i++)
-                                _queryBlockedDomains.TryAdd(bR.ReadShortString(), new Counter(bR.ReadInt32()));
+                                _queryBlockedDomains.TryAdd(bR.BaseStream.ReadShortString(), new Counter(bR.ReadInt32()));
                         }
 
                         {
                             int count = bR.ReadInt32();
+                            _queryTypes = new ConcurrentDictionary<DnsResourceRecordType, Counter>(1, count);
+
                             for (int i = 0; i < count; i++)
                                 _queryTypes.TryAdd((DnsResourceRecordType)bR.ReadUInt16(), new Counter(bR.ReadInt32()));
                         }
 
+                        _protocolTypes = new ConcurrentDictionary<DnsTransportProtocol, Counter>(1, 0);
+
                         {
                             int count = bR.ReadInt32();
+                            _clientIpAddressesUdpTcp = new ConcurrentDictionary<IPAddress, (Counter, Counter)>(1, count);
+
                             for (int i = 0; i < count; i++)
-                                _clientIpAddresses.TryAdd(IPAddressExtension.Parse(bR), new Counter(bR.ReadInt32()));
+                                _clientIpAddressesUdpTcp.TryAdd(IPAddressExtensions.ReadFrom(bR), (new Counter(bR.ReadInt32()), new Counter()));
+
+                            if (version < 6)
+                                _totalClients = count;
                         }
+
+                        if (version >= 4)
+                        {
+                            int count = bR.ReadInt32();
+
+                            for (int i = 0; i < count; i++)
+                            {
+                                _ = new DnsQuestionRecord(bR.BaseStream);
+                                _ = bR.ReadInt32();
+                            }
+                        }
+
+                        if (version >= 5)
+                        {
+                            int count = bR.ReadInt32();
+                            ConcurrentDictionary<IPAddress, Counter> errorIpAddresses = new ConcurrentDictionary<IPAddress, Counter>(1, count);
+
+                            for (int i = 0; i < count; i++)
+                                errorIpAddresses.TryAdd(IPAddressExtensions.ReadFrom(bR), new Counter(bR.ReadInt32()));
+                        }
+
+                        break;
+
+                    case 7:
+                    case 8:
+                    case 9:
+                    case 10:
+                        _totalQueries = bR.ReadInt64();
+                        _totalNoError = bR.ReadInt64();
+                        _totalServerFailure = bR.ReadInt64();
+                        _totalNxDomain = bR.ReadInt64();
+                        _totalRefused = bR.ReadInt64();
+
+                        _totalAuthoritative = bR.ReadInt64();
+                        _totalRecursive = bR.ReadInt64();
+                        _totalCached = bR.ReadInt64();
+                        _totalBlocked = bR.ReadInt64();
+
+                        if (version >= 8)
+                            _totalDropped = bR.ReadInt64();
+
+                        _totalClients = bR.ReadInt64();
+
+                        {
+                            int count = bR.ReadInt32();
+                            _queryDomains = new ConcurrentDictionary<string, Counter>(1, count);
+
+                            for (int i = 0; i < count; i++)
+                                _queryDomains.TryAdd(bR.BaseStream.ReadShortString(), new Counter(bR.ReadInt64()));
+                        }
+
+                        {
+                            int count = bR.ReadInt32();
+                            _queryBlockedDomains = new ConcurrentDictionary<string, Counter>(1, count);
+
+                            for (int i = 0; i < count; i++)
+                                _queryBlockedDomains.TryAdd(bR.BaseStream.ReadShortString(), new Counter(bR.ReadInt64()));
+                        }
+
+                        {
+                            int count = bR.ReadInt32();
+                            _queryTypes = new ConcurrentDictionary<DnsResourceRecordType, Counter>(1, count);
+
+                            for (int i = 0; i < count; i++)
+                                _queryTypes.TryAdd((DnsResourceRecordType)bR.ReadUInt16(), new Counter(bR.ReadInt64()));
+                        }
+
+                        if (version >= 8)
+                        {
+                            int count = bR.ReadInt32();
+                            _protocolTypes = new ConcurrentDictionary<DnsTransportProtocol, Counter>(1, count);
+
+                            for (int i = 0; i < count; i++)
+                                _protocolTypes.TryAdd((DnsTransportProtocol)bR.ReadByte(), new Counter(bR.ReadInt64()));
+                        }
+                        else
+                        {
+                            _protocolTypes = new ConcurrentDictionary<DnsTransportProtocol, Counter>(1, 0);
+                        }
+
+                        if (version >= 9)
+                        {
+                            int count = bR.ReadInt32();
+                            _clientIpAddressesUdpTcp = new ConcurrentDictionary<IPAddress, (Counter, Counter)>(1, count);
+
+                            for (int i = 0; i < count; i++)
+                                _clientIpAddressesUdpTcp.TryAdd(IPAddressExtensions.ReadFrom(bR), (new Counter(bR.ReadInt64()), new Counter(bR.ReadInt64())));
+                        }
+                        else
+                        {
+                            int count = bR.ReadInt32();
+                            _clientIpAddressesUdpTcp = new ConcurrentDictionary<IPAddress, (Counter, Counter)>(1, count);
+
+                            for (int i = 0; i < count; i++)
+                                _clientIpAddressesUdpTcp.TryAdd(IPAddressExtensions.ReadFrom(bR), (new Counter(bR.ReadInt64()), new Counter()));
+                        }
+
+                        if (version < 10)
+                        {
+                            int count = bR.ReadInt32();
+
+                            for (int i = 0; i < count; i++)
+                            {
+                                _ = new DnsQuestionRecord(bR.BaseStream);
+                                _ = bR.ReadInt64();
+                            }
+                        }
+
+                        if (version <= 8)
+                        {
+                            int count = bR.ReadInt32();
+
+                            for (int i = 0; i < count; i++)
+                            {
+                                _ = IPAddressExtensions.ReadFrom(bR);
+                                _ = bR.ReadInt64();
+                            }
+                        }
+
                         break;
 
                     default:
@@ -1388,11 +2085,11 @@ namespace DnsServerCore.Dns
 
             #region private
 
-            private static List<KeyValuePair<string, int>> GetTopList(List<KeyValuePair<string, int>> list, int limit)
+            private static List<KeyValuePair<string, T>> GetTopList<T>(List<KeyValuePair<string, T>> list, int limit) where T : DashboardStats.TopStats
             {
-                list.Sort(delegate (KeyValuePair<string, int> item1, KeyValuePair<string, int> item2)
+                list.Sort(delegate (KeyValuePair<string, T> item1, KeyValuePair<string, T> item2)
                 {
-                    return item2.Value.CompareTo(item1.Value);
+                    return item2.Value.Hits.CompareTo(item1.Value.Hits);
                 });
 
                 if (list.Count > limit)
@@ -1406,6 +2103,11 @@ namespace DnsServerCore.Dns
                 return new Counter();
             }
 
+            private static (Counter, Counter) GetNewCounterTuple<T>(T key)
+            {
+                return (new Counter(), new Counter());
+            }
+
             #endregion
 
             #region public
@@ -1415,7 +2117,7 @@ namespace DnsServerCore.Dns
                 _locked = true;
             }
 
-            public void Update(DnsQuestionRecord query, StatsResponseCode responseCode, StatsResponseType responseType, IPAddress clientIpAddress)
+            public void Update(DnsQuestionRecord query, DnsResponseCode responseCode, DnsServerResponseType responseType, IPAddress clientIpAddress, DnsTransportProtocol protocol, bool rateLimited)
             {
                 if (_locked)
                     return;
@@ -1423,74 +2125,129 @@ namespace DnsServerCore.Dns
                 if (clientIpAddress.IsIPv4MappedToIPv6)
                     clientIpAddress = clientIpAddress.MapToIPv4();
 
-                string domain = query.Name.ToLower();
+                _totalQueries++;
 
-                Interlocked.Increment(ref _totalQueries);
-
-                switch (responseCode)
+                if (responseType == DnsServerResponseType.Dropped)
                 {
-                    case StatsResponseCode.NoError:
-                        if (responseType != StatsResponseType.Blocked) //skip blocked domains
-                        {
-                            _queryDomains.GetOrAdd(domain, GetNewCounter).Increment();
-                            _queries.GetOrAdd(query, GetNewCounter).Increment();
-                        }
+                    _totalDropped++;
 
-                        Interlocked.Increment(ref _totalNoError);
-                        break;
+                    if (rateLimited)
+                    {
+                        if (protocol == DnsTransportProtocol.Udp)
+                            _clientIpAddressesUdpTcp.GetOrAdd(clientIpAddress, GetNewCounterTuple).Item1.Increment();
+                        else
+                            _clientIpAddressesUdpTcp.GetOrAdd(clientIpAddress, GetNewCounterTuple).Item2.Increment();
 
-                    case StatsResponseCode.ServerFailure:
-                        Interlocked.Increment(ref _totalServerFailure);
-                        break;
+                        _totalClients = _clientIpAddressesUdpTcp.Count;
+                    }
+                }
+                else
+                {
+                    switch (responseCode)
+                    {
+                        case DnsResponseCode.NoError:
+                            if (query is not null)
+                            {
+                                switch (responseType)
+                                {
+                                    case DnsServerResponseType.Blocked:
+                                    case DnsServerResponseType.UpstreamBlocked:
+                                    case DnsServerResponseType.UpstreamBlockedCached:
+                                        //skip blocked domains
+                                        break;
 
-                    case StatsResponseCode.NameError:
-                        Interlocked.Increment(ref _totalNameError);
-                        break;
+                                    default:
+                                        _queryDomains.GetOrAdd(query.Name.ToLowerInvariant(), GetNewCounter).Increment();
+                                        break;
+                                }
+                            }
 
-                    case StatsResponseCode.Refused:
-                        Interlocked.Increment(ref _totalRefused);
-                        break;
+                            _totalNoError++;
+                            break;
+
+                        case DnsResponseCode.ServerFailure:
+                            _totalServerFailure++;
+                            break;
+
+                        case DnsResponseCode.NxDomain:
+                            _totalNxDomain++;
+                            break;
+
+                        case DnsResponseCode.Refused:
+                            _totalRefused++;
+                            break;
+                    }
+
+                    switch (responseType)
+                    {
+                        case DnsServerResponseType.Authoritative:
+                            _totalAuthoritative++;
+                            break;
+
+                        case DnsServerResponseType.Recursive:
+                            _totalRecursive++;
+                            break;
+
+                        case DnsServerResponseType.Cached:
+                            _totalCached++;
+                            break;
+
+                        case DnsServerResponseType.Blocked:
+                            if (query is not null)
+                                _queryBlockedDomains.GetOrAdd(query.Name.ToLowerInvariant(), GetNewCounter).Increment();
+
+                            _totalBlocked++;
+                            break;
+
+                        case DnsServerResponseType.UpstreamBlocked:
+                            _totalRecursive++;
+
+                            if (query is not null)
+                                _queryBlockedDomains.GetOrAdd(query.Name.ToLowerInvariant(), GetNewCounter).Increment();
+
+                            _totalBlocked++;
+                            break;
+
+                        case DnsServerResponseType.UpstreamBlockedCached:
+                            _totalCached++;
+
+                            if (query is not null)
+                                _queryBlockedDomains.GetOrAdd(query.Name.ToLowerInvariant(), GetNewCounter).Increment();
+
+                            _totalBlocked++;
+                            break;
+                    }
+
+                    if (query is not null)
+                        _queryTypes.GetOrAdd(query.Type, GetNewCounter).Increment();
+
+                    if (protocol == DnsTransportProtocol.Udp)
+                        _clientIpAddressesUdpTcp.GetOrAdd(clientIpAddress, GetNewCounterTuple).Item1.Increment();
+                    else
+                        _clientIpAddressesUdpTcp.GetOrAdd(clientIpAddress, GetNewCounterTuple).Item2.Increment();
+
+                    _totalClients = _clientIpAddressesUdpTcp.Count;
                 }
 
-                switch (responseType)
-                {
-                    case StatsResponseType.Authoritative:
-                        Interlocked.Increment(ref _totalAuthoritative);
-                        break;
-
-                    case StatsResponseType.Recursive: //recursion
-                        Interlocked.Increment(ref _totalRecursive);
-                        break;
-
-                    case StatsResponseType.Cached:
-                        Interlocked.Increment(ref _totalCached);
-                        break;
-
-                    case StatsResponseType.Blocked:
-                        _queryBlockedDomains.GetOrAdd(domain, GetNewCounter).Increment();
-                        Interlocked.Increment(ref _totalBlocked);
-                        break;
-                }
-
-                _queryTypes.GetOrAdd(query.Type, GetNewCounter).Increment();
-                _clientIpAddresses.GetOrAdd(clientIpAddress, GetNewCounter).Increment();
+                _protocolTypes.GetOrAdd(protocol, GetNewCounter).Increment();
             }
 
-            public void Merge(StatCounter statCounter)
+            public void Merge(StatCounter statCounter, bool isDailyStatCounter = false, bool skipLock = false)
             {
-                if (!_locked || !statCounter._locked)
+                if (!skipLock && (!_locked || !statCounter._locked))
                     throw new DnsServerException("StatCounter must be locked.");
 
                 _totalQueries += statCounter._totalQueries;
                 _totalNoError += statCounter._totalNoError;
                 _totalServerFailure += statCounter._totalServerFailure;
-                _totalNameError += statCounter._totalNameError;
+                _totalNxDomain += statCounter._totalNxDomain;
                 _totalRefused += statCounter._totalRefused;
 
                 _totalAuthoritative += statCounter._totalAuthoritative;
                 _totalRecursive += statCounter._totalRecursive;
                 _totalCached += statCounter._totalCached;
                 _totalBlocked += statCounter._totalBlocked;
+                _totalDropped += statCounter._totalDropped;
 
                 foreach (KeyValuePair<string, Counter> queryDomain in statCounter._queryDomains)
                     _queryDomains.GetOrAdd(queryDomain.Key, GetNewCounter).Merge(queryDomain.Value);
@@ -1501,11 +2258,123 @@ namespace DnsServerCore.Dns
                 foreach (KeyValuePair<DnsResourceRecordType, Counter> queryType in statCounter._queryTypes)
                     _queryTypes.GetOrAdd(queryType.Key, GetNewCounter).Merge(queryType.Value);
 
-                foreach (KeyValuePair<IPAddress, Counter> clientIpAddress in statCounter._clientIpAddresses)
-                    _clientIpAddresses.GetOrAdd(clientIpAddress.Key, GetNewCounter).Merge(clientIpAddress.Value);
+                foreach (KeyValuePair<DnsTransportProtocol, Counter> protocolType in statCounter._protocolTypes)
+                    _protocolTypes.GetOrAdd(protocolType.Key, GetNewCounter).Merge(protocolType.Value);
 
-                foreach (KeyValuePair<DnsQuestionRecord, Counter> query in statCounter._queries)
-                    _queries.GetOrAdd(query.Key, GetNewCounter).Merge(query.Value);
+                foreach (KeyValuePair<IPAddress, (Counter, Counter)> clientIpAddress in statCounter._clientIpAddressesUdpTcp)
+                {
+                    (Counter, Counter) counterTuple = _clientIpAddressesUdpTcp.GetOrAdd(clientIpAddress.Key, GetNewCounterTuple);
+                    counterTuple.Item1.Merge(clientIpAddress.Value.Item1);
+                    counterTuple.Item2.Merge(clientIpAddress.Value.Item2);
+                }
+
+                _totalClients = _clientIpAddressesUdpTcp.Count;
+                _totalClientsDailyStatsSummation += statCounter._totalClients;
+
+                if (isDailyStatCounter && (statCounter._totalClients > statCounter._clientIpAddressesUdpTcp.Count))
+                    _truncationFoundDuringMerge = true;
+            }
+
+            public bool Truncate(int limit)
+            {
+                bool truncated = false;
+
+                if (_queryDomains.Count > limit)
+                {
+                    List<KeyValuePair<string, Counter>> topDomainsList = new List<KeyValuePair<string, Counter>>(_queryDomains);
+
+                    topDomainsList.Sort(delegate (KeyValuePair<string, Counter> item1, KeyValuePair<string, Counter> item2)
+                    {
+                        return item2.Value.Count.CompareTo(item1.Value.Count);
+                    });
+
+                    if (topDomainsList.Count > limit)
+                        topDomainsList.RemoveRange(limit, topDomainsList.Count - limit);
+
+                    ConcurrentDictionary<string, Counter> queryDomains = new ConcurrentDictionary<string, Counter>(1, topDomainsList.Count);
+
+                    foreach (KeyValuePair<string, Counter> item in topDomainsList)
+                        queryDomains[item.Key] = item.Value;
+
+                    _queryDomains = queryDomains;
+                    truncated = true;
+                }
+
+                if (_queryBlockedDomains.Count > limit)
+                {
+                    List<KeyValuePair<string, Counter>> topBlockedDomainsList = new List<KeyValuePair<string, Counter>>(_queryBlockedDomains);
+
+                    topBlockedDomainsList.Sort(delegate (KeyValuePair<string, Counter> item1, KeyValuePair<string, Counter> item2)
+                    {
+                        return item2.Value.Count.CompareTo(item1.Value.Count);
+                    });
+
+                    if (topBlockedDomainsList.Count > limit)
+                        topBlockedDomainsList.RemoveRange(limit, topBlockedDomainsList.Count - limit);
+
+                    ConcurrentDictionary<string, Counter> queryBlockedDomains = new ConcurrentDictionary<string, Counter>(1, topBlockedDomainsList.Count);
+
+                    foreach (KeyValuePair<string, Counter> item in topBlockedDomainsList)
+                        queryBlockedDomains[item.Key] = item.Value;
+
+                    _queryBlockedDomains = queryBlockedDomains;
+                    truncated = true;
+                }
+
+                if (_queryTypes.Count > limit)
+                {
+                    List<KeyValuePair<DnsResourceRecordType, Counter>> queryTypesList = new List<KeyValuePair<DnsResourceRecordType, Counter>>(_queryTypes);
+
+                    queryTypesList.Sort(delegate (KeyValuePair<DnsResourceRecordType, Counter> item1, KeyValuePair<DnsResourceRecordType, Counter> item2)
+                    {
+                        return item2.Value.Count.CompareTo(item1.Value.Count);
+                    });
+
+                    if (queryTypesList.Count > limit)
+                    {
+                        long othersCount = 0;
+
+                        for (int i = limit; i < queryTypesList.Count; i++)
+                            othersCount += queryTypesList[i].Value.Count;
+
+                        queryTypesList.RemoveRange(limit - 1, queryTypesList.Count - (limit - 1));
+                        queryTypesList.Add(new KeyValuePair<DnsResourceRecordType, Counter>(DnsResourceRecordType.Unknown, new Counter(othersCount)));
+                    }
+
+                    ConcurrentDictionary<DnsResourceRecordType, Counter> queryTypes = new ConcurrentDictionary<DnsResourceRecordType, Counter>(1, queryTypesList.Count);
+
+                    foreach (KeyValuePair<DnsResourceRecordType, Counter> item in queryTypesList)
+                        queryTypes[item.Key] = item.Value;
+
+                    _queryTypes = queryTypes;
+                    truncated = true;
+                }
+
+                if (_clientIpAddressesUdpTcp.Count > limit)
+                {
+                    List<KeyValuePair<IPAddress, (Counter, Counter)>> topClientsList = new List<KeyValuePair<IPAddress, (Counter, Counter)>>(_clientIpAddressesUdpTcp);
+
+                    topClientsList.Sort(delegate (KeyValuePair<IPAddress, (Counter, Counter)> x, KeyValuePair<IPAddress, (Counter, Counter)> y)
+                    {
+                        long x1 = x.Value.Item1.Count + x.Value.Item2.Count;
+                        long y1 = y.Value.Item1.Count + y.Value.Item2.Count;
+
+                        return y1.CompareTo(x1);
+                    });
+
+                    if (topClientsList.Count > limit)
+                        topClientsList.RemoveRange(limit, topClientsList.Count - limit);
+
+                    ConcurrentDictionary<IPAddress, (Counter, Counter)> clientIpAddressesUdpTcp = new ConcurrentDictionary<IPAddress, (Counter, Counter)>(1, topClientsList.Count);
+
+                    foreach (KeyValuePair<IPAddress, (Counter, Counter)> item in topClientsList)
+                        clientIpAddressesUdpTcp[item.Key] = item.Value;
+
+                    _clientIpAddressesUdpTcp = clientIpAddressesUdpTcp;
+                    truncated = true;
+                }
+
+                return truncated;
             }
 
             public void WriteTo(BinaryWriter bW)
@@ -1514,24 +2383,27 @@ namespace DnsServerCore.Dns
                     throw new DnsServerException("StatCounter must be locked.");
 
                 bW.Write(Encoding.ASCII.GetBytes("SC")); //format
-                bW.Write((byte)3); //version
+                bW.Write((byte)10); //version
 
                 bW.Write(_totalQueries);
                 bW.Write(_totalNoError);
                 bW.Write(_totalServerFailure);
-                bW.Write(_totalNameError);
+                bW.Write(_totalNxDomain);
                 bW.Write(_totalRefused);
 
                 bW.Write(_totalAuthoritative);
                 bW.Write(_totalRecursive);
                 bW.Write(_totalCached);
                 bW.Write(_totalBlocked);
+                bW.Write(_totalDropped);
+
+                bW.Write(_totalClients);
 
                 {
                     bW.Write(_queryDomains.Count);
                     foreach (KeyValuePair<string, Counter> queryDomain in _queryDomains)
                     {
-                        bW.WriteShortString(queryDomain.Key);
+                        bW.BaseStream.WriteShortString(queryDomain.Key);
                         bW.Write(queryDomain.Value.Count);
                     }
                 }
@@ -1540,7 +2412,7 @@ namespace DnsServerCore.Dns
                     bW.Write(_queryBlockedDomains.Count);
                     foreach (KeyValuePair<string, Counter> queryBlockedDomain in _queryBlockedDomains)
                     {
-                        bW.WriteShortString(queryBlockedDomain.Key);
+                        bW.BaseStream.WriteShortString(queryBlockedDomain.Key);
                         bW.Write(queryBlockedDomain.Value.Count);
                     }
                 }
@@ -1555,82 +2427,237 @@ namespace DnsServerCore.Dns
                 }
 
                 {
-                    bW.Write(_clientIpAddresses.Count);
-                    foreach (KeyValuePair<IPAddress, Counter> clientIpAddress in _clientIpAddresses)
+                    bW.Write(_protocolTypes.Count);
+                    foreach (KeyValuePair<DnsTransportProtocol, Counter> protocolType in _protocolTypes)
+                    {
+                        bW.Write((byte)protocolType.Key);
+                        bW.Write(protocolType.Value.Count);
+                    }
+                }
+
+                {
+                    bW.Write(_clientIpAddressesUdpTcp.Count);
+                    foreach (KeyValuePair<IPAddress, (Counter, Counter)> clientIpAddress in _clientIpAddressesUdpTcp)
                     {
                         clientIpAddress.Key.WriteTo(bW);
-                        bW.Write(clientIpAddress.Value.Count);
+                        bW.Write(clientIpAddress.Value.Item1.Count);
+                        bW.Write(clientIpAddress.Value.Item2.Count);
                     }
                 }
             }
 
-            public List<KeyValuePair<string, int>> GetTopDomains(int limit)
+            public DashboardStats.StatsData GetStatsData()
             {
-                List<KeyValuePair<string, int>> topDomains = new List<KeyValuePair<string, int>>(10);
+                return new DashboardStats.StatsData
+                {
+                    TotalQueries = _totalQueries,
+                    TotalNoError = _totalNoError,
+                    TotalServerFailure = _totalServerFailure,
+                    TotalNxDomain = _totalNxDomain,
+                    TotalRefused = _totalRefused,
+
+                    TotalAuthoritative = _totalAuthoritative,
+                    TotalRecursive = _totalRecursive,
+                    TotalCached = _totalCached,
+                    TotalBlocked = _totalBlocked,
+                    TotalDropped = _totalDropped,
+
+                    TotalClients = _totalClients
+                };
+            }
+
+            public DashboardStats.ChartData GetQueryResponseChartData()
+            {
+                return new DashboardStats.ChartData()
+                {
+                    Labels =
+                    [
+                        "Authoritative",
+                        "Recursive",
+                        "Cached",
+                        "Blocked",
+                        "Dropped"
+                    ],
+                    DataSets =
+                    [
+                        new DashboardStats.DataSet()
+                        {
+                            Data =
+                            [
+                                _totalAuthoritative,
+                                _totalRecursive,
+                                _totalCached,
+                                _totalBlocked,
+                                _totalDropped
+                            ]
+                        }
+                    ]
+                };
+            }
+
+            public DashboardStats.TopStats[] GetTopDomainStats(int limit)
+            {
+                List<KeyValuePair<string, DashboardStats.TopStats>> topDomainsList = new List<KeyValuePair<string, DashboardStats.TopStats>>(_queryDomains.Count);
 
                 foreach (KeyValuePair<string, Counter> item in _queryDomains)
-                    topDomains.Add(new KeyValuePair<string, int>(item.Key, item.Value.Count));
+                    topDomainsList.Add(new KeyValuePair<string, DashboardStats.TopStats>(item.Key, new DashboardStats.TopStats { Name = item.Key, Hits = item.Value.Count }));
 
-                return GetTopList(topDomains, limit);
+                List<KeyValuePair<string, DashboardStats.TopStats>> topDomainsData = GetTopList(topDomainsList, limit);
+                DashboardStats.TopStats[] topDomains = new DashboardStats.TopStats[topDomainsData.Count];
+
+                for (int i = 0; i < topDomainsData.Count; i++)
+                    topDomains[i] = topDomainsData[i].Value;
+
+                return topDomains;
             }
 
-            public List<KeyValuePair<string, int>> GetTopBlockedDomains(int limit)
+            public DashboardStats.TopStats[] GetTopBlockedDomainStats(int limit)
             {
-                List<KeyValuePair<string, int>> topBlockedDomains = new List<KeyValuePair<string, int>>(10);
+                List<KeyValuePair<string, DashboardStats.TopStats>> topBlockedDomainsList = new List<KeyValuePair<string, DashboardStats.TopStats>>(_queryBlockedDomains.Count);
 
                 foreach (KeyValuePair<string, Counter> item in _queryBlockedDomains)
-                    topBlockedDomains.Add(new KeyValuePair<string, int>(item.Key, item.Value.Count));
+                    topBlockedDomainsList.Add(new KeyValuePair<string, DashboardStats.TopStats>(item.Key, new DashboardStats.TopStats { Name = item.Key, Hits = item.Value.Count }));
 
-                return GetTopList(topBlockedDomains, limit);
+                List<KeyValuePair<string, DashboardStats.TopStats>> topBlockedDomainsData = GetTopList(topBlockedDomainsList, limit);
+                DashboardStats.TopStats[] topBlockedDomains = new DashboardStats.TopStats[topBlockedDomainsData.Count];
+
+                for (int i = 0; i < topBlockedDomainsData.Count; i++)
+                    topBlockedDomains[i] = topBlockedDomainsData[i].Value;
+
+                return topBlockedDomains;
             }
 
-            public List<KeyValuePair<string, int>> GetTopClients(int limit)
+            public DashboardStats.TopClientStats[] GetTopClientStats(int limit)
             {
-                List<KeyValuePair<string, int>> topClients = new List<KeyValuePair<string, int>>(10);
+                List<KeyValuePair<string, DashboardStats.TopClientStats>> topClientsList = new List<KeyValuePair<string, DashboardStats.TopClientStats>>(_clientIpAddressesUdpTcp.Count);
 
-                foreach (KeyValuePair<IPAddress, Counter> item in _clientIpAddresses)
-                    topClients.Add(new KeyValuePair<string, int>(item.Key.ToString(), item.Value.Count));
+                foreach (KeyValuePair<IPAddress, (Counter, Counter)> item in _clientIpAddressesUdpTcp)
+                    topClientsList.Add(new KeyValuePair<string, DashboardStats.TopClientStats>(item.Key.ToString(), new DashboardStats.TopClientStats { Name = item.Key.ToString(), Hits = item.Value.Item1.Count + item.Value.Item2.Count }));
 
-                return GetTopList(topClients, limit);
+                List<KeyValuePair<string, DashboardStats.TopClientStats>> topClientsData = GetTopList(topClientsList, limit);
+                DashboardStats.TopClientStats[] topClients = new DashboardStats.TopClientStats[topClientsData.Count];
+
+                for (int i = 0; i < topClientsData.Count; i++)
+                    topClients[i] = topClientsData[i].Value;
+
+                return topClients;
             }
 
-            public List<KeyValuePair<string, int>> GetTopQueryTypes(int limit)
+            public DashboardStats.ChartData GetTopQueryTypesChartData()
             {
-                List<KeyValuePair<string, int>> queryTypes = new List<KeyValuePair<string, int>>(10);
+                List<KeyValuePair<string, long>> queryTypes = new List<KeyValuePair<string, long>>(_queryTypes.Count);
 
                 foreach (KeyValuePair<DnsResourceRecordType, Counter> item in _queryTypes)
-                    queryTypes.Add(new KeyValuePair<string, int>(item.Key.ToString(), item.Value.Count));
+                    queryTypes.Add(new KeyValuePair<string, long>(item.Key.ToString(), item.Value.Count));
 
-                queryTypes.Sort(delegate (KeyValuePair<string, int> item1, KeyValuePair<string, int> item2)
+                queryTypes.Sort(delegate (KeyValuePair<string, long> item1, KeyValuePair<string, long> item2)
                 {
                     return item2.Value.CompareTo(item1.Value);
                 });
 
-                if (queryTypes.Count > limit)
+                string[] queryTypeLabels = new string[queryTypes.Count];
+                long[] queryTypeData = new long[queryTypes.Count];
+
+                for (int i = 0; i < queryTypes.Count; i++)
                 {
-                    int othersCount = 0;
+                    KeyValuePair<string, long> topQueryTypeData = queryTypes[i];
 
-                    for (int i = limit; i < queryTypes.Count; i++)
-                        othersCount += queryTypes[i].Value;
-
-                    queryTypes.RemoveRange((limit - 1), queryTypes.Count - (limit - 1));
-                    queryTypes.Add(new KeyValuePair<string, int>("Others", othersCount));
+                    queryTypeLabels[i] = topQueryTypeData.Key;
+                    queryTypeData[i] = topQueryTypeData.Value;
                 }
 
-                return queryTypes;
+                return new DashboardStats.ChartData()
+                {
+                    Labels = queryTypeLabels,
+                    DataSets =
+                    [
+                        new DashboardStats.DataSet()
+                        {
+                            Data = queryTypeData
+                        }
+                    ]
+                };
             }
 
-            public List<KeyValuePair<DnsQuestionRecord, int>> GetEligibleQueries(int minimumHits)
+            public DashboardStats.ChartData GetTopProtocolTypesChartData()
             {
-                List<KeyValuePair<DnsQuestionRecord, int>> eligibleQueries = new List<KeyValuePair<DnsQuestionRecord, int>>(100);
+                List<KeyValuePair<string, long>> protocolTypes = new List<KeyValuePair<string, long>>(_protocolTypes.Count);
 
-                foreach (KeyValuePair<DnsQuestionRecord, Counter> item in _queries)
+                foreach (KeyValuePair<DnsTransportProtocol, Counter> protocolType in _protocolTypes)
+                    protocolTypes.Add(new KeyValuePair<string, long>(protocolType.Key.ToString(), protocolType.Value.Count));
+
+                protocolTypes.Sort(delegate (KeyValuePair<string, long> item1, KeyValuePair<string, long> item2)
                 {
-                    if (item.Value.Count >= minimumHits)
-                        eligibleQueries.Add(new KeyValuePair<DnsQuestionRecord, int>(item.Key, item.Value.Count));
+                    return item2.Value.CompareTo(item1.Value);
+                });
+
+                string[] topProtocolLabels = new string[protocolTypes.Count];
+                long[] topProtocolData = new long[protocolTypes.Count];
+
+                for (int i = 0; i < protocolTypes.Count; i++)
+                {
+                    KeyValuePair<string, long> topProtocolTypeData = protocolTypes[i];
+
+                    topProtocolLabels[i] = topProtocolTypeData.Key;
+                    topProtocolData[i] = topProtocolTypeData.Value;
                 }
 
-                return eligibleQueries;
+                return new DashboardStats.ChartData()
+                {
+                    Labels = topProtocolLabels,
+                    DataSets =
+                    [
+                        new DashboardStats.DataSet()
+                        {
+                            Data = topProtocolData
+                        }
+                    ]
+                };
+            }
+
+            public Dictionary<NetworkAddress, (long, long)> GetClientSubnetStats(IEnumerable<int> ipv4Prefixes, IEnumerable<int> ipv6Prefixes)
+            {
+                Dictionary<NetworkAddress, (long, long)> clientSubnetStats = new Dictionary<NetworkAddress, (long, long)>(_clientIpAddressesUdpTcp.Count);
+
+                void UpdateClientSubnetStats(NetworkAddress clientSubnet, (Counter, Counter) value)
+                {
+                    if (clientSubnetStats.TryGetValue(clientSubnet, out ValueTuple<long, long> existingValue))
+                    {
+                        existingValue.Item1 += value.Item1.Count;
+                        existingValue.Item2 += value.Item2.Count;
+                    }
+                    else
+                    {
+                        clientSubnetStats.Add(clientSubnet, (value.Item1.Count, value.Item2.Count));
+                    }
+                }
+
+                foreach (KeyValuePair<IPAddress, (Counter, Counter)> item in _clientIpAddressesUdpTcp)
+                {
+                    switch (item.Key.AddressFamily)
+                    {
+                        case AddressFamily.InterNetwork:
+                            IPAddress clientIPv4 = item.Key;
+
+                            foreach (int ipv4Prefix in ipv4Prefixes)
+                                UpdateClientSubnetStats(new NetworkAddress(clientIPv4, (byte)ipv4Prefix), item.Value);
+
+                            break;
+
+                        case AddressFamily.InterNetworkV6:
+                            IPAddress clientIPv6 = item.Key;
+
+                            foreach (int ipv6Prefix in ipv6Prefixes)
+                                UpdateClientSubnetStats(new NetworkAddress(clientIPv6, (byte)ipv6Prefix), item.Value);
+
+                            break;
+
+                        default:
+                            throw new NotSupportedException("AddressFamily not supported.");
+                    }
+                }
+
+                return clientSubnetStats;
             }
 
             #endregion
@@ -1640,35 +2667,46 @@ namespace DnsServerCore.Dns
             public bool IsLocked
             { get { return _locked; } }
 
-            public int TotalQueries
+            public long TotalQueries
             { get { return _totalQueries; } }
 
-            public int TotalNoError
+            public long TotalNoError
             { get { return _totalNoError; } }
 
-            public int TotalServerFailure
+            public long TotalServerFailure
             { get { return _totalServerFailure; } }
 
-            public int TotalNameError
-            { get { return _totalNameError; } }
+            public long TotalNxDomain
+            { get { return _totalNxDomain; } }
 
-            public int TotalRefused
+            public long TotalRefused
             { get { return _totalRefused; } }
 
-            public int TotalAuthoritative
+            public long TotalAuthoritative
             { get { return _totalAuthoritative; } }
 
-            public int TotalRecursive
+            public long TotalRecursive
             { get { return _totalRecursive; } }
 
-            public int TotalCached
+            public long TotalCached
             { get { return _totalCached; } }
 
-            public int TotalBlocked
+            public long TotalBlocked
             { get { return _totalBlocked; } }
 
-            public int TotalClients
-            { get { return _clientIpAddresses.Count; } }
+            public long TotalDropped
+            { get { return _totalDropped; } }
+
+            public long TotalClients
+            {
+                get
+                {
+                    if (_truncationFoundDuringMerge)
+                        return _totalClientsDailyStatsSummation;
+
+                    return _totalClients;
+                }
+            }
 
             #endregion
 
@@ -1676,7 +2714,7 @@ namespace DnsServerCore.Dns
             {
                 #region variables
 
-                int _count;
+                long _count;
 
                 #endregion
 
@@ -1685,7 +2723,7 @@ namespace DnsServerCore.Dns
                 public Counter()
                 { }
 
-                public Counter(int count)
+                public Counter(long count)
                 {
                     _count = count;
                 }
@@ -1696,7 +2734,7 @@ namespace DnsServerCore.Dns
 
                 public void Increment()
                 {
-                    Interlocked.Increment(ref _count);
+                    _count++;
                 }
 
                 public void Merge(Counter counter)
@@ -1708,34 +2746,38 @@ namespace DnsServerCore.Dns
 
                 #region properties
 
-                public int Count
+                public long Count
                 { get { return _count; } }
 
                 #endregion
             }
         }
 
-        class StatsQueueItem
+        readonly struct StatsQueueItem
         {
             #region variables
 
-            public readonly DateTime _dateTime;
-            public readonly DnsQuestionRecord _query;
-            public readonly StatsResponseCode _responseCode;
-            public readonly StatsResponseType _responseType;
-            public readonly IPAddress _clientIpAddress;
+            public readonly DateTime _timestamp;
+
+            public readonly DnsDatagram _request;
+            public readonly IPEndPoint _remoteEP;
+            public readonly DnsTransportProtocol _protocol;
+            public readonly DnsDatagram _response;
+            public readonly bool _rateLimited;
 
             #endregion
 
             #region constructor
 
-            public StatsQueueItem(DnsQuestionRecord query, StatsResponseCode responseCode, StatsResponseType responseType, IPAddress clientIpAddress)
+            public StatsQueueItem(DnsDatagram request, IPEndPoint remoteEP, DnsTransportProtocol protocol, DnsDatagram response, bool rateLimited)
             {
-                _dateTime = DateTime.UtcNow;
-                _query = query;
-                _responseCode = responseCode;
-                _responseType = responseType;
-                _clientIpAddress = clientIpAddress;
+                _timestamp = DateTime.UtcNow;
+
+                _request = request;
+                _remoteEP = remoteEP;
+                _protocol = protocol;
+                _response = response;
+                _rateLimited = rateLimited;
             }
 
             #endregion

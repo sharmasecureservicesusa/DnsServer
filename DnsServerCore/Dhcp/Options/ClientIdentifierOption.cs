@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2019  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2024  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -19,11 +19,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 using System;
 using System.IO;
+using TechnitiumLibrary;
 using TechnitiumLibrary.IO;
 
 namespace DnsServerCore.Dhcp.Options
 {
-    class ClientIdentifierOption : DhcpOption, IEquatable<ClientIdentifierOption>
+    public class ClientIdentifierOption : DhcpOption, IEquatable<ClientIdentifierOption>
     {
         #region variables
 
@@ -47,6 +48,16 @@ namespace DnsServerCore.Dhcp.Options
 
         #endregion
 
+        #region static
+
+        public static ClientIdentifierOption Parse(string clientIdentifier)
+        {
+            string[] parts = clientIdentifier.Split('-');
+            return new ClientIdentifierOption(byte.Parse(parts[0]), Convert.FromHexString(parts[1]));
+        }
+
+        #endregion
+
         #region protected
 
         protected override void ParseOptionValue(Stream s)
@@ -59,7 +70,7 @@ namespace DnsServerCore.Dhcp.Options
                 throw new EndOfStreamException();
 
             _type = (byte)type;
-            _identifier = s.ReadBytes((int)s.Length - 1);
+            _identifier = s.ReadExactly((int)s.Length - 1);
         }
 
         protected override void WriteOptionValue(Stream s)
@@ -105,10 +116,12 @@ namespace DnsServerCore.Dhcp.Options
 
         public override int GetHashCode()
         {
-            int hashCode = 937899003;
-            hashCode = hashCode * -1521134295 + _type.GetHashCode();
-            hashCode = hashCode * -1521134295 + BitConverter.ToInt32(_identifier, 0);
-            return hashCode;
+            return HashCode.Combine(_type, _identifier.GetArrayHashCode());
+        }
+
+        public override string ToString()
+        {
+            return _type.ToString() + "-" + Convert.ToHexString(_identifier);
         }
 
         #endregion

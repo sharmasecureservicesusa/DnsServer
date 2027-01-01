@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2020  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2025  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -17,7 +17,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 */
 
-using DnsServerCore.Dns.ZoneManagers;
+using System.Threading.Tasks;
 using TechnitiumLibrary.Net.Dns;
 
 namespace DnsServerCore.Dns
@@ -26,31 +26,36 @@ namespace DnsServerCore.Dns
     {
         #region variables
 
-        readonly DnsQuestionRecord _prefetchQuery;
+        readonly DnsQuestionRecord _prefetchQuestion;
 
         #endregion
 
         #region constructor
 
-        public ResolverPrefetchDnsCache(AuthZoneManager authZoneManager, CacheZoneManager cacheZoneManager, DnsQuestionRecord prefetchQuery)
-            : base(authZoneManager, cacheZoneManager)
+        public ResolverPrefetchDnsCache(DnsServer dnsServer, bool skipDnsAppAuthoritativeRequestHandlers, DnsQuestionRecord prefetchQuestion)
+            : base(dnsServer, skipDnsAppAuthoritativeRequestHandlers)
         {
-            _prefetchQuery = prefetchQuery;
+            _prefetchQuestion = prefetchQuestion;
         }
 
         #endregion
 
         #region public
 
-        public override DnsDatagram Query(DnsDatagram request, bool serveStale = false)
+        public override Task<DnsDatagram> QueryAsync(DnsDatagram request, bool serveStale = false, bool findClosestNameServers = false, bool resetExpiry = false)
         {
-            if (_prefetchQuery.Equals(request.Question[0]))
+            if (_prefetchQuestion.Equals(request.Question[0]))
             {
+                //request is for prefetch question
+
+                if (!findClosestNameServers)
+                    return Task.FromResult<DnsDatagram>(null); //dont give answer from cache for prefetch question
+
                 //return closest name servers so that the recursive resolver queries them to refreshes cache instead of returning response from cache
-                return _cacheZoneManager.QueryClosestDelegation(request);
+                return QueryClosestDelegationAsync(request);
             }
 
-            return base.Query(request, serveStale);
+            return base.QueryAsync(request, serveStale, findClosestNameServers, resetExpiry);
         }
 
         #endregion

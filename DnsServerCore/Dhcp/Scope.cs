@@ -1,6 +1,6 @@
 ﻿/*
 Technitium DNS Server
-Copyright (C) 2020  Shreyas Zare (shreyas@technitium.com)
+Copyright (C) 2026  Shreyas Zare (shreyas@technitium.com)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -18,21 +18,27 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 using DnsServerCore.Dhcp.Options;
+using DnsServerCore.Dns;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using TechnitiumLibrary;
 using TechnitiumLibrary.IO;
 using TechnitiumLibrary.Net;
 using TechnitiumLibrary.Net.Dns;
+using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
 namespace DnsServerCore.Dhcp
 {
-    public class Scope : IComparable<Scope>
+    public sealed class Scope : IComparable<Scope>, IDisposable
     {
         #region variables
 
@@ -47,24 +53,40 @@ namespace DnsServerCore.Dhcp
         byte _leaseTimeMinutes = 0;
         ushort _offerDelayTime;
 
+        readonly LogManager _log;
+        readonly DhcpServer _dhcpServer;
+
+        bool _pingCheckEnabled;
+        ushort _pingCheckTimeout = 1000;
+        byte _pingCheckRetries = 2;
+
         //dhcp options
         string _domainName;
+        IReadOnlyCollection<string> _domainSearchList;
+        bool _dnsUpdates = true;
+        bool _dnsOverwriteForDynamicLease = false;
         uint _dnsTtl = 900;
         IPAddress _serverAddress;
         string _serverHostName;
         string _bootFileName;
         IPAddress _routerAddress;
         bool _useThisDnsServer;
-        ICollection<IPAddress> _dnsServers;
-        ICollection<IPAddress> _winsServers;
-        ICollection<IPAddress> _ntpServers;
-        ICollection<ClasslessStaticRouteOption.Route> _staticRoutes;
+        IReadOnlyCollection<IPAddress> _dnsServers;
+        IReadOnlyCollection<IPAddress> _winsServers;
+        IReadOnlyCollection<IPAddress> _ntpServers;
+        IReadOnlyCollection<string> _ntpServerDomainNames;
+        IReadOnlyCollection<ClasslessStaticRouteOption.Route> _staticRoutes;
         IReadOnlyDictionary<string, VendorSpecificInformationOption> _vendorInfo;
+        IReadOnlyCollection<IPAddress> _capwapAcIpAddresses;
+        IReadOnlyCollection<IPAddress> _tftpServerAddreses;
 
         //advanced options
-        ICollection<Exclusion> _exclusions;
+        IReadOnlyCollection<DhcpOption> _genericOptions;
+        IReadOnlyCollection<Exclusion> _exclusions;
         readonly ConcurrentDictionary<ClientIdentifierOption, Lease> _reservedLeases = new ConcurrentDictionary<ClientIdentifierOption, Lease>();
         bool _allowOnlyReservedLeases;
+        bool _blockLocallyAdministeredMacAddresses;
+        bool _ignoreClientIdentifierOption;
 
         //leases
         readonly ConcurrentDictionary<ClientIdentifierOption, Lease> _leases = new ConcurrentDictionary<ClientIdentifierOption, Lease>();
@@ -77,7 +99,7 @@ namespace DnsServerCore.Dhcp
         const int OFFER_EXPIRY_SECONDS = 60; //1 mins offer expiry
         readonly ConcurrentDictionary<ClientIdentifierOption, Lease> _offers = new ConcurrentDictionary<ClientIdentifierOption, Lease>();
         IPAddress _lastAddressOffered;
-        readonly object _lastAddressOfferedLock = new object();
+        readonly SemaphoreSlim _lastAddressOfferedLock = new SemaphoreSlim(1, 1);
         IPAddress _interfaceAddress;
         int _interfaceIndex;
         DateTime _lastModified = DateTime.UtcNow;
@@ -86,18 +108,28 @@ namespace DnsServerCore.Dhcp
 
         #region constructor
 
-        public Scope(string name, bool enabled, IPAddress startingAddress, IPAddress endingAddress, IPAddress subnetMask)
+        public Scope(string name, bool enabled, IPAddress startingAddress, IPAddress endingAddress, IPAddress subnetMask, LogManager log, DhcpServer dhcpServer)
         {
+            ValidateScopeName(name);
+
             _name = name;
             _enabled = enabled;
 
             ChangeNetwork(startingAddress, endingAddress, subnetMask);
+
+            _log = log;
+            _dhcpServer = dhcpServer;
         }
 
-        public Scope(BinaryReader bR)
+        public Scope(Stream s, LogManager log, DhcpServer dhcpServer)
         {
-            if (Encoding.ASCII.GetString(bR.ReadBytes(2)) != "SC")
+            if (Encoding.ASCII.GetString(s.ReadExactly(2)) != "SC")
                 throw new InvalidDataException("DhcpServer scope file format is invalid.");
+
+            _log = log;
+            _dhcpServer = dhcpServer;
+
+            BinaryReader bR = new BinaryReader(s);
 
             byte version = bR.ReadByte();
             switch (version)
@@ -106,10 +138,16 @@ namespace DnsServerCore.Dhcp
                 case 2:
                 case 3:
                 case 4:
-                    _name = bR.ReadShortString();
+                case 5:
+                case 6:
+                case 7:
+                case 8:
+                case 9:
+                case 10:
+                    _name = s.ReadShortString();
                     _enabled = bR.ReadBoolean();
 
-                    ChangeNetwork(IPAddressExtension.Parse(bR), IPAddressExtension.Parse(bR), IPAddressExtension.Parse(bR));
+                    ChangeNetwork(IPAddressExtensions.ReadFrom(bR), IPAddressExtensions.ReadFrom(bR), IPAddressExtensions.ReadFrom(bR));
 
                     _leaseTimeDays = bR.ReadUInt16();
                     _leaseTimeHours = bR.ReadByte();
@@ -117,31 +155,57 @@ namespace DnsServerCore.Dhcp
 
                     _offerDelayTime = bR.ReadUInt16();
 
-                    _domainName = bR.ReadShortString();
+                    if (version >= 5)
+                    {
+                        _pingCheckEnabled = bR.ReadBoolean();
+                        _pingCheckTimeout = bR.ReadUInt16();
+                        _pingCheckRetries = bR.ReadByte();
+                    }
+
+                    _domainName = s.ReadShortString();
                     if (string.IsNullOrWhiteSpace(_domainName))
                         _domainName = null;
+
+                    if (version >= 7)
+                    {
+                        int count = bR.ReadByte();
+                        if (count > 0)
+                        {
+                            string[] domainSearchStrings = new string[count];
+
+                            for (int i = 0; i < count; i++)
+                                domainSearchStrings[i] = s.ReadShortString();
+
+                            _domainSearchList = domainSearchStrings;
+                        }
+
+                        _dnsUpdates = bR.ReadBoolean();
+                    }
+
+                    if (version >= 10)
+                        _dnsOverwriteForDynamicLease = bR.ReadBoolean();
 
                     _dnsTtl = bR.ReadUInt32();
 
                     if (version >= 2)
                     {
-                        _serverAddress = IPAddressExtension.Parse(bR);
+                        _serverAddress = IPAddressExtensions.ReadFrom(bR);
                         if (_serverAddress.Equals(IPAddress.Any))
                             _serverAddress = null;
                     }
 
                     if (version >= 3)
                     {
-                        _serverHostName = bR.ReadShortString();
+                        _serverHostName = s.ReadShortString();
                         if (string.IsNullOrEmpty(_serverHostName))
                             _serverHostName = null;
 
-                        _bootFileName = bR.ReadShortString();
+                        _bootFileName = s.ReadShortString();
                         if (string.IsNullOrEmpty(_bootFileName))
                             _bootFileName = null;
                     }
 
-                    _routerAddress = IPAddressExtension.Parse(bR);
+                    _routerAddress = IPAddressExtensions.ReadFrom(bR);
                     if (_routerAddress.Equals(IPAddress.Any))
                         _routerAddress = null;
 
@@ -159,7 +223,7 @@ namespace DnsServerCore.Dhcp
                                 IPAddress[] dnsServers = new IPAddress[count];
 
                                 for (int i = 0; i < count; i++)
-                                    dnsServers[i] = IPAddressExtension.Parse(bR);
+                                    dnsServers[i] = IPAddressExtensions.ReadFrom(bR);
 
                                 _dnsServers = dnsServers;
                             }
@@ -173,7 +237,7 @@ namespace DnsServerCore.Dhcp
                             IPAddress[] winsServers = new IPAddress[count];
 
                             for (int i = 0; i < count; i++)
-                                winsServers[i] = IPAddressExtension.Parse(bR);
+                                winsServers[i] = IPAddressExtensions.ReadFrom(bR);
 
                             _winsServers = winsServers;
                         }
@@ -186,9 +250,23 @@ namespace DnsServerCore.Dhcp
                             IPAddress[] ntpServers = new IPAddress[count];
 
                             for (int i = 0; i < count; i++)
-                                ntpServers[i] = IPAddressExtension.Parse(bR);
+                                ntpServers[i] = IPAddressExtensions.ReadFrom(bR);
 
                             _ntpServers = ntpServers;
+                        }
+                    }
+
+                    if (version >= 7)
+                    {
+                        int count = bR.ReadByte();
+                        if (count > 0)
+                        {
+                            string[] ntpServerDomainNames = new string[count];
+
+                            for (int i = 0; i < count; i++)
+                                ntpServerDomainNames[i] = s.ReadShortString();
+
+                            _ntpServerDomainNames = ntpServerDomainNames;
                         }
                     }
 
@@ -214,13 +292,61 @@ namespace DnsServerCore.Dhcp
 
                             for (int i = 0; i < count; i++)
                             {
-                                string vendorClassIdentifier = bR.ReadShortString();
+                                string vendorClassIdentifier = s.ReadShortString();
                                 VendorSpecificInformationOption vendorSpecificInformation = new VendorSpecificInformationOption(bR.ReadBuffer());
 
                                 vendorInfo.Add(vendorClassIdentifier, vendorSpecificInformation);
                             }
 
                             _vendorInfo = vendorInfo;
+                        }
+                    }
+
+                    if (version >= 7)
+                    {
+                        int count = bR.ReadByte();
+                        if (count > 0)
+                        {
+                            IPAddress[] capwapAcIpAddresses = new IPAddress[count];
+
+                            for (int i = 0; i < count; i++)
+                                capwapAcIpAddresses[i] = IPAddressExtensions.ReadFrom(bR);
+
+                            _capwapAcIpAddresses = capwapAcIpAddresses;
+                        }
+                    }
+
+                    if (version >= 8)
+                    {
+                        int count = bR.ReadByte();
+                        if (count > 0)
+                        {
+                            IPAddress[] tftpServerAddreses = new IPAddress[count];
+
+                            for (int i = 0; i < count; i++)
+                                tftpServerAddreses[i] = IPAddressExtensions.ReadFrom(bR);
+
+                            _tftpServerAddreses = tftpServerAddreses;
+                        }
+                    }
+
+                    if (version >= 8)
+                    {
+                        int count = bR.ReadByte();
+                        if (count > 0)
+                        {
+                            DhcpOption[] genericOptions = new DhcpOption[count];
+
+                            for (int i = 0; i < count; i++)
+                            {
+                                DhcpOptionCode code = (DhcpOptionCode)bR.ReadByte();
+                                short length = bR.ReadInt16();
+                                byte[] value = s.ReadExactly(length);
+
+                                genericOptions[i] = new DhcpOption(code, value);
+                            }
+
+                            _genericOptions = genericOptions;
                         }
                     }
 
@@ -231,7 +357,7 @@ namespace DnsServerCore.Dhcp
                             Exclusion[] exclusions = new Exclusion[count];
 
                             for (int i = 0; i < count; i++)
-                                exclusions[i] = new Exclusion(IPAddressExtension.Parse(bR), IPAddressExtension.Parse(bR));
+                                exclusions[i] = new Exclusion(IPAddressExtensions.ReadFrom(bR), IPAddressExtensions.ReadFrom(bR));
 
                             _exclusions = exclusions;
                         }
@@ -250,6 +376,16 @@ namespace DnsServerCore.Dhcp
 
                         _allowOnlyReservedLeases = bR.ReadBoolean();
                     }
+
+                    if (version >= 6)
+                        _blockLocallyAdministeredMacAddresses = bR.ReadBoolean();
+                    else
+                        _blockLocallyAdministeredMacAddresses = false;
+
+                    if (version >= 9)
+                        _ignoreClientIdentifierOption = bR.ReadBoolean();
+                    else
+                        _ignoreClientIdentifierOption = false;
 
                     {
                         int count = bR.ReadInt32();
@@ -273,9 +409,35 @@ namespace DnsServerCore.Dhcp
 
         #endregion
 
+        #region IDisposable
+
+        bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+
+            _lastAddressOfferedLock?.Dispose();
+
+            _disposed = true;
+            GC.SuppressFinalize(this);
+        }
+
+        #endregion
+
         #region static
 
-        public static bool IsAddressInRange(IPAddress address, IPAddress startingAddress, IPAddress endingAddress)
+        internal static void ValidateScopeName(string name)
+        {
+            foreach (char invalidChar in Path.GetInvalidFileNameChars())
+            {
+                if (name.Contains(invalidChar))
+                    throw new DhcpServerException("The scope name contains an invalid character: " + invalidChar);
+            }
+        }
+
+        private static bool IsAddressInRange(IPAddress address, IPAddress startingAddress, IPAddress endingAddress)
         {
             uint addressNumber = address.ConvertIpToNumber();
             uint startingAddressNumber = startingAddress.ConvertIpToNumber();
@@ -284,80 +446,110 @@ namespace DnsServerCore.Dhcp
             return (startingAddressNumber <= addressNumber) && (addressNumber <= endingAddressNumber);
         }
 
+        private static void ValidateIpv4(IReadOnlyCollection<IPAddress> value, string paramName)
+        {
+            if (value is not null)
+            {
+                foreach (IPAddress ip in value)
+                {
+                    if (ip.AddressFamily != AddressFamily.InterNetwork)
+                        throw new ArgumentException("The address must be an IPv4 address: " + ip.ToString(), paramName);
+                }
+            }
+        }
+
+        private static void ValidateIpv4(IPAddress value, string paramName)
+        {
+            if ((value is not null) && (value.AddressFamily != AddressFamily.InterNetwork))
+                throw new ArgumentException("The address must be an IPv4 address: " + value.ToString(), paramName);
+        }
+
         #endregion
 
         #region private
 
-        private uint GetLeaseTime()
-        {
-            return Convert.ToUInt32((_leaseTimeDays * 24 * 60 * 60) + (_leaseTimeHours * 60 * 60) + (_leaseTimeMinutes * 60));
-        }
-
-        private bool IsAddressAvailable(ref IPAddress address)
+        private async Task<AddressStatus> IsAddressAvailableAsync(IPAddress address)
         {
             if (address.Equals(_routerAddress))
-                return false;
+                return AddressStatus.FALSE;
 
             if ((_dnsServers != null) && _dnsServers.Contains(address))
-                return false;
+                return AddressStatus.FALSE;
 
             if ((_winsServers != null) && _winsServers.Contains(address))
-                return false;
+                return AddressStatus.FALSE;
 
             if ((_ntpServers != null) && _ntpServers.Contains(address))
-                return false;
+                return AddressStatus.FALSE;
 
             if (_exclusions != null)
             {
                 foreach (Exclusion exclusion in _exclusions)
                 {
                     if (IsAddressInRange(address, exclusion.StartingAddress, exclusion.EndingAddress))
-                    {
-                        address = exclusion.EndingAddress;
-                        return false;
-                    }
+                        return new AddressStatus(false, exclusion.EndingAddress);
                 }
             }
 
-            foreach (Lease reservedLease in _reservedLeases.Values)
+            foreach (KeyValuePair<ClientIdentifierOption, Lease> reservedLease in _reservedLeases)
             {
-                if (address.Equals(reservedLease.Address))
-                    return false;
+                if (address.Equals(reservedLease.Value.Address))
+                    return AddressStatus.FALSE;
             }
 
             foreach (KeyValuePair<ClientIdentifierOption, Lease> lease in _leases)
             {
                 if (address.Equals(lease.Value.Address))
-                    return false;
+                    return AddressStatus.FALSE;
             }
 
             foreach (KeyValuePair<ClientIdentifierOption, Lease> offer in _offers)
             {
                 if (address.Equals(offer.Value.Address))
-                    return false;
+                    return AddressStatus.FALSE;
             }
 
-            return true;
+            if (_pingCheckEnabled)
+            {
+                try
+                {
+                    using (Ping ping = new Ping())
+                    {
+                        int retry = 0;
+                        do
+                        {
+                            PingReply reply = await ping.SendPingAsync(address, _pingCheckTimeout);
+                            if (reply.Status == IPStatus.Success)
+                                return AddressStatus.FALSE; //address is in use
+                        }
+                        while (++retry < _pingCheckRetries);
+                    }
+                }
+                catch
+                { }
+            }
+
+            return AddressStatus.TRUE;
         }
 
-        private bool IsAddressAlreadyAllocated(Lease reservedLease)
+        private bool IsAddressAlreadyAllocated(IPAddress address, ClientIdentifierOption clientIdentifier)
         {
             foreach (KeyValuePair<ClientIdentifierOption, Lease> lease in _leases)
             {
-                if (reservedLease.Address.Equals(lease.Value.Address))
-                    return !lease.Key.Equals(reservedLease.ClientIdentifier);
+                if (address.Equals(lease.Value.Address))
+                    return !lease.Key.Equals(clientIdentifier);
             }
 
             foreach (KeyValuePair<ClientIdentifierOption, Lease> offer in _offers)
             {
-                if (reservedLease.Address.Equals(offer.Value.Address))
-                    return !offer.Key.Equals(reservedLease.ClientIdentifier);
+                if (address.Equals(offer.Value.Address))
+                    return !offer.Key.Equals(clientIdentifier);
             }
 
             return false;
         }
 
-        private ClientFullyQualifiedDomainNameOption GetClientFullyQualifiedDomainNameOption(DhcpMessage request)
+        private ClientFullyQualifiedDomainNameOption GetClientFullyQualifiedDomainNameOption(DhcpMessage request, string reservedLeaseHostName)
         {
             ClientFullyQualifiedDomainNameFlags responseFlags = ClientFullyQualifiedDomainNameFlags.None;
 
@@ -381,15 +573,20 @@ namespace DnsServerCore.Dhcp
 
             string clientDomainName;
 
-            if (string.IsNullOrWhiteSpace(request.ClientFullyQualifiedDomainName.DomainName))
+            if (!string.IsNullOrWhiteSpace(reservedLeaseHostName))
+            {
+                //domain name override by server
+                clientDomainName = DhcpServer.GetSanitizedHostName(reservedLeaseHostName) + "." + _domainName;
+            }
+            else if (string.IsNullOrWhiteSpace(request.ClientFullyQualifiedDomainName.DomainName))
             {
                 //client domain empty and expects server for a fqdn domain name
-                if (request.HostName == null)
+                if ((request.HostName is null) || string.IsNullOrWhiteSpace(request.HostName.HostName))
                     return null; //server unable to decide a name for client
 
-                clientDomainName = request.HostName.HostName + "." + _domainName;
+                clientDomainName = DhcpServer.GetSanitizedHostName(request.HostName.HostName) + "." + _domainName;
             }
-            else if (request.ClientFullyQualifiedDomainName.DomainName.Contains("."))
+            else if (request.ClientFullyQualifiedDomainName.DomainName.Contains('.'))
             {
                 //client domain is fqdn
                 if (request.ClientFullyQualifiedDomainName.DomainName.EndsWith("." + _domainName, StringComparison.OrdinalIgnoreCase))
@@ -409,6 +606,64 @@ namespace DnsServerCore.Dhcp
             }
 
             return new ClientFullyQualifiedDomainNameOption(responseFlags, 255, 255, clientDomainName);
+        }
+
+        private void ConvertToReservedLease(Lease lease)
+        {
+            //convert dynamic to reserved lease
+            lease.ConvertToReserved();
+
+            //add reserved lease
+            Lease reservedLease = new Lease(LeaseType.Reserved, null, DhcpMessageHardwareAddressType.Ethernet, lease.HardwareAddress, lease.Address, null);
+            _reservedLeases[reservedLease.ClientIdentifier] = reservedLease;
+
+            //update DNS
+            _dhcpServer.AddDnsEntries(this, lease);
+        }
+
+        private void ConvertToDynamicLease(Lease lease)
+        {
+            //convert reserved to dynamic lease
+            lease.ConvertToDynamic();
+
+            //remove reserved lease
+            Lease reservedLease = new Lease(LeaseType.Reserved, null, DhcpMessageHardwareAddressType.Ethernet, lease.HardwareAddress, lease.Address, null);
+            _reservedLeases.TryRemove(reservedLease.ClientIdentifier, out _);
+
+            //update DNS
+            _dhcpServer.AddDnsEntries(this, lease);
+
+            //remove any old single address exclusion entry
+            if (_exclusions != null)
+            {
+                foreach (Exclusion exclusion in _exclusions)
+                {
+                    if (exclusion.StartingAddress.Equals(lease.Address) && exclusion.EndingAddress.Equals(lease.Address))
+                    {
+                        //remove single address exclusion entry
+                        if (_exclusions.Count == 1)
+                        {
+                            _exclusions = null;
+                        }
+                        else
+                        {
+                            List<Exclusion> exclusions = new List<Exclusion>();
+
+                            foreach (Exclusion exc in _exclusions)
+                            {
+                                if (exc.Equals(exclusion))
+                                    continue;
+
+                                exclusions.Add(exc);
+                            }
+
+                            _exclusions = exclusions;
+                        }
+
+                        break;
+                    }
+                }
+            }
         }
 
         #endregion
@@ -439,10 +694,13 @@ namespace DnsServerCore.Dhcp
                             //found interface for this scope range
 
                             //check if interface has dynamic ipv4 address assigned via dhcp
-                            foreach (IPAddress dhcpServerAddress in ipInterface.DhcpServerAddresses)
+                            if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
                             {
-                                if (dhcpServerAddress.AddressFamily == AddressFamily.InterNetwork)
-                                    throw new DhcpServerException("DHCP Server requires static IP address to work correctly but the network interface was found to have a dynamic IP address [" + ip.Address.ToString() + "] assigned by another DHCP server: " + dhcpServerAddress.ToString());
+                                foreach (IPAddress dhcpServerAddress in ipInterface.DhcpServerAddresses)
+                                {
+                                    if (dhcpServerAddress.AddressFamily == AddressFamily.InterNetwork)
+                                        throw new DhcpServerException("DHCP Server requires static IP address to work correctly but the network interface was found to have a dynamic IP address [" + ip.Address.ToString() + "] assigned by another DHCP server: " + dhcpServerAddress.ToString());
+                                }
                             }
 
                             _interfaceAddress = ip.Address;
@@ -453,26 +711,29 @@ namespace DnsServerCore.Dhcp
                 }
             }
 
-            //check if at least one interface has static ip address
-            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
             {
-                if (nic.OperationalStatus != OperationalStatus.Up)
-                    continue;
-
-                IPInterfaceProperties ipInterface = nic.GetIPProperties();
-
-                foreach (UnicastIPAddressInformation ip in ipInterface.UnicastAddresses)
+                //check if at least one interface has static ip address
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
                 {
-                    if (ip.Address.AddressFamily == AddressFamily.InterNetwork)
+                    if (nic.OperationalStatus != OperationalStatus.Up)
+                        continue;
+
+                    IPInterfaceProperties ipInterface = nic.GetIPProperties();
+
+                    foreach (UnicastIPAddressInformation ip in ipInterface.UnicastAddresses)
                     {
-                        //check if address is static
-                        if (ipInterface.DhcpServerAddresses.Count < 1)
+                        if (ip.Address.AddressFamily == AddressFamily.InterNetwork)
                         {
-                            //found static ip address so this scope can be activated
-                            //using ANY ip address for this scope interface since we dont know the relay agent network 
-                            _interfaceAddress = IPAddress.Any;
-                            _interfaceIndex = -1;
-                            return true;
+                            //check if address is static
+                            if (ipInterface.DhcpServerAddresses.Count < 1)
+                            {
+                                //found static ip address so this scope can be activated
+                                //using ANY ip address for this scope interface since we dont know the relay agent network 
+                                _interfaceAddress = IPAddress.Any;
+                                _interfaceIndex = -1;
+                                return true;
+                            }
                         }
                     }
                 }
@@ -484,12 +745,61 @@ namespace DnsServerCore.Dhcp
 
         internal void FindThisDnsServerAddress()
         {
-            NetworkInterface[] networkInterfaces = NetworkInterface.GetAllNetworkInterfaces();
-
-            //find interface in current scope network range
             uint networkAddressNumber = _networkAddress.ConvertIpToNumber();
             uint subnetMaskNumber = _subnetMask.ConvertIpToNumber();
 
+            DnsServer dnsServer = _dhcpServer.DnsServer;
+            if (dnsServer is not null)
+            {
+                bool dnsOnAny = false;
+
+                foreach (IPEndPoint localEP in dnsServer.LocalEndPoints)
+                {
+                    if (localEP.Address.Equals(IPAddress.Any))
+                    {
+                        dnsOnAny = true;
+                        break;
+                    }
+                }
+
+                if (!dnsOnAny)
+                {
+                    //find local EP in scope network range
+                    foreach (IPEndPoint localEP in dnsServer.LocalEndPoints)
+                    {
+                        if (localEP.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            uint addressNumber = localEP.Address.ConvertIpToNumber();
+
+                            if ((addressNumber & subnetMaskNumber) == networkAddressNumber)
+                            {
+                                //found address in this scope range to use as dns server
+                                _dnsServers = new IPAddress[] { localEP.Address };
+                                return;
+                            }
+                        }
+                    }
+
+                    //find any local EP available
+                    foreach (IPEndPoint localEP in dnsServer.LocalEndPoints)
+                    {
+                        if ((localEP.Address.AddressFamily == AddressFamily.InterNetwork) && !IPAddress.IsLoopback(localEP.Address))
+                        {
+                            //found address to use as dns server
+                            _dnsServers = new IPAddress[] { localEP.Address };
+                            return;
+                        }
+                    }
+
+                    //no useable address was found
+                    _dnsServers = null;
+                    return;
+                }
+            }
+
+            NetworkInterface[] networkInterfaces = NetworkInterface.GetAllNetworkInterfaces();
+
+            //find interface in current scope network range
             foreach (NetworkInterface nic in networkInterfaces)
             {
                 if (nic.OperationalStatus != OperationalStatus.Up)
@@ -558,6 +868,11 @@ namespace DnsServerCore.Dhcp
             _dnsServers = null;
         }
 
+        internal uint GetLeaseTime()
+        {
+            return Convert.ToUInt32((_leaseTimeDays * 24 * 60 * 60) + (_leaseTimeHours * 60 * 60) + (_leaseTimeMinutes * 60));
+        }
+
         internal bool IsAddressInRange(IPAddress address)
         {
             return IsAddressInRange(address, _startingAddress, _endingAddress);
@@ -586,23 +901,34 @@ namespace DnsServerCore.Dhcp
             return false;
         }
 
+        internal bool IsAddressReserved(IPAddress address)
+        {
+            foreach (KeyValuePair<ClientIdentifierOption, Lease> reservedLease in _reservedLeases)
+            {
+                if (address.Equals(reservedLease.Value.Address))
+                    return true;
+            }
+
+            return false;
+        }
+
         internal Lease GetReservedLease(DhcpMessage request)
         {
-            return GetReservedLease(new ClientIdentifierOption((byte)request.HardwareAddressType, request.ClientHardwareAddress));
+            return GetReservedLease(new ClientIdentifierOption((byte)request.HardwareAddressType, request.ClientHardwareAddress), request.GetClientIdentifier(_ignoreClientIdentifierOption));
         }
 
-        internal Lease GetReservedLease(DhcpMessageHardwareAddressType hardwareAddressType, byte[] identifier)
+        private Lease GetReservedLease(ClientIdentifierOption reservedLeasesClientIdentifier, ClientIdentifierOption clientIdentifier)
         {
-            return GetReservedLease(new ClientIdentifierOption((byte)hardwareAddressType, identifier));
-        }
-
-        private Lease GetReservedLease(ClientIdentifierOption clientIdentifier)
-        {
-            if (_reservedLeases.TryGetValue(clientIdentifier, out Lease reservedLease))
+            if (_reservedLeases.TryGetValue(reservedLeasesClientIdentifier, out Lease reservedLease))
             {
                 //reserved address exists
-                if (IsAddressAlreadyAllocated(reservedLease))
-                    return null; //reserved lease address is already allocated so ignore reserved lease
+                if (IsAddressAlreadyAllocated(reservedLease.Address, clientIdentifier))
+                {
+                    //reserved lease address is already allocated so ignore reserved lease
+                    _log.Write("DHCP Server cannot allocate reserved lease [" + reservedLease.Address.ToString() + "] to " + BitConverter.ToString(reservedLeasesClientIdentifier.Identifier) + " for scope '" + _name + "': The IP address is already allocated.");
+
+                    return null;
+                }
 
                 return reservedLease;
             }
@@ -610,31 +936,85 @@ namespace DnsServerCore.Dhcp
             return null;
         }
 
-        internal Lease GetOffer(DhcpMessage request)
+        internal bool HasReservedLeaseHostName(Lease lease)
         {
-            if (_leases.TryGetValue(request.ClientIdentifier, out Lease existingLease))
+            ClientIdentifierOption reservedLeasesClientIdentifier = new ClientIdentifierOption((byte)DhcpMessageHardwareAddressType.Ethernet, lease.HardwareAddress);
+
+            if (_reservedLeases.TryGetValue(reservedLeasesClientIdentifier, out Lease reservedLease) && reservedLease.Address.Equals(lease.Address))
+                return !string.IsNullOrWhiteSpace(reservedLease.HostName);
+
+            return false;
+        }
+
+        internal async Task<Lease> GetOfferAsync(DhcpMessage request)
+        {
+            ClientIdentifierOption clientIdentifier = request.GetClientIdentifier(_ignoreClientIdentifierOption);
+
+            if (_leases.TryGetValue(clientIdentifier, out Lease existingLease))
             {
                 //lease already exists
-                if ((existingLease.Type == LeaseType.Reserved) || !IsAddressExcluded(existingLease.Address))
-                    return existingLease; //existing lease is reserved or dynamic allocation is not excluded
+                if (existingLease.Type == LeaseType.Reserved)
+                {
+                    Lease existingReservedLease = GetReservedLease(request);
+                    if ((existingReservedLease is not null) && (existingReservedLease.Address == existingLease.Address))
+                        return existingLease; //return existing reserved lease
 
-                //remove existing dynamic lease
-                ReleaseLease(existingLease);
+                    //reserved lease address was changed; proceed to offer new lease
+                }
+                else
+                {
+                    //is dynamic lease
+                    if (IsAddressExcluded(existingLease.Address))
+                    {
+                        //remove existing dynamic lease; proceed to offer new lease
+                        ReleaseLease(existingLease);
+                    }
+                    else
+                    {
+                        if (_blockLocallyAdministeredMacAddresses)
+                        {
+                            if ((request.HardwareAddressType == DhcpMessageHardwareAddressType.Ethernet) && ((request.ClientHardwareAddress[0] & 0x02) > 0))
+                            {
+                                _log.Write("DHCP Server failed to offer IP address to " + request.GetClientFullIdentifier() + " for scope '" + _name + "': the scope does not allow locally administered MAC addresses.");
+
+                                //prevent renewing existing dynamic lease
+                                return null;
+                            }
+                        }
+
+                        //return existing dynamic lease
+                        return existingLease;
+                    }
+                }
             }
 
             Lease reservedLease = GetReservedLease(request);
             if (reservedLease != null)
             {
-                Lease reservedOffer = new Lease(LeaseType.Reserved, request.ClientIdentifier, request.HostName?.HostName, request.ClientHardwareAddress, reservedLease.Address, null, GetLeaseTime());
-                _offers[request.ClientIdentifier] = reservedOffer;
+                Lease reservedOffer = new Lease(LeaseType.Reserved, clientIdentifier, null, request.ClientHardwareAddress, reservedLease.Address, null, GetLeaseTime());
+                _offers[clientIdentifier] = reservedOffer;
                 return reservedOffer;
             }
 
             if (_allowOnlyReservedLeases)
-                throw new DhcpServerException("DHCP Server failed to offer IP address to " + request.GetClientFullIdentifier() + ": scope allows only reserved lease allocations.");
+            {
+                _log.Write("DHCP Server failed to offer IP address to " + request.GetClientFullIdentifier() + " for scope '" + _name + "': the scope allows only reserved lease allocations.");
+
+                return null;
+            }
+
+            if (_blockLocallyAdministeredMacAddresses)
+            {
+                if ((request.HardwareAddressType == DhcpMessageHardwareAddressType.Ethernet) && ((request.ClientHardwareAddress[0] & 0x02) > 0))
+                {
+                    _log.Write("DHCP Server failed to offer IP address to " + request.GetClientFullIdentifier() + " for scope '" + _name + "': the scope does not allow locally administered MAC addresses.");
+
+                    return null;
+                }
+            }
 
             Lease dummyOffer = new Lease(LeaseType.None, null, null, null, null, null, 0);
-            Lease existingOffer = _offers.GetOrAdd(request.ClientIdentifier, dummyOffer);
+            Lease existingOffer = _offers.GetOrAdd(clientIdentifier, dummyOffer);
 
             if (dummyOffer != existingOffer)
             {
@@ -655,13 +1035,18 @@ namespace DnsServerCore.Dhcp
                 //client wish to get this address
                 IPAddress requestedAddress = request.RequestedIpAddress.Address;
 
-                if (IsAddressInRange(requestedAddress) && IsAddressAvailable(ref requestedAddress))
-                    offerAddress = requestedAddress;
+                if (IsAddressInRange(requestedAddress))
+                {
+                    AddressStatus addressStatus = await IsAddressAvailableAsync(requestedAddress);
+                    if (addressStatus.IsAddressAvailable)
+                        offerAddress = requestedAddress;
+                }
             }
 
-            if (offerAddress == null)
+            if (offerAddress is null)
             {
-                lock (_lastAddressOfferedLock)
+                await _lastAddressOfferedLock.WaitAsync();
+                try
                 {
                     //find free address from scope
                     offerAddress = _lastAddressOffered;
@@ -675,39 +1060,54 @@ namespace DnsServerCore.Dhcp
                         if (nextOfferAddressNumber > endingAddressNumber)
                         {
                             if (offerAddressWasResetFromEnd)
-                                throw new DhcpServerException("DHCP Server failed to offer IP address to " + request.GetClientFullIdentifier() + ": address unavailable due to address pool exhaustion.");
+                            {
+                                _log.Write("DHCP Server failed to offer IP address to " + request.GetClientFullIdentifier() + " for scope '" + _name + "': address unavailable due to address pool exhaustion.");
 
-                            offerAddress = IPAddressExtension.ConvertNumberToIp(_startingAddress.ConvertIpToNumber() - 1u);
+                                return null;
+                            }
+
+                            offerAddress = IPAddressExtensions.ConvertNumberToIp(_startingAddress.ConvertIpToNumber() - 1u);
                             offerAddressWasResetFromEnd = true;
                             continue;
                         }
 
-                        offerAddress = IPAddressExtension.ConvertNumberToIp(nextOfferAddressNumber);
+                        offerAddress = IPAddressExtensions.ConvertNumberToIp(nextOfferAddressNumber);
 
-                        if (IsAddressAvailable(ref offerAddress))
+                        AddressStatus addressStatus = await IsAddressAvailableAsync(offerAddress);
+                        if (addressStatus.IsAddressAvailable)
                             break;
+
+                        if (addressStatus.NewAddress is not null)
+                            offerAddress = addressStatus.NewAddress;
                     }
 
                     _lastAddressOffered = offerAddress;
                 }
+                finally
+                {
+                    _lastAddressOfferedLock.Release();
+                }
             }
 
-            Lease offerLease = new Lease(LeaseType.Dynamic, request.ClientIdentifier, request.HostName?.HostName, request.ClientHardwareAddress, offerAddress, null, GetLeaseTime());
-            return _offers[request.ClientIdentifier] = offerLease;
+            Lease offerLease = new Lease(LeaseType.Dynamic, clientIdentifier, null, request.ClientHardwareAddress, offerAddress, null, GetLeaseTime());
+            return _offers[clientIdentifier] = offerLease;
         }
 
         internal Lease GetExistingLeaseOrOffer(DhcpMessage request)
         {
-            if (_leases.TryGetValue(request.ClientIdentifier, out Lease existingLease))
-                return existingLease;
+            ClientIdentifierOption clientIdentifier = request.GetClientIdentifier(_ignoreClientIdentifierOption);
 
-            if (_offers.TryGetValue(request.ClientIdentifier, out Lease existingOffer))
+            //check for lease offer first since it may have a different IP address to offer
+            if (_offers.TryGetValue(clientIdentifier, out Lease existingOffer))
                 return existingOffer;
+
+            if (_leases.TryGetValue(clientIdentifier, out Lease existingLease))
+                return existingLease;
 
             return null;
         }
 
-        internal List<DhcpOption> GetOptions(DhcpMessage request, IPAddress serverIdentifierAddress)
+        internal async Task<List<DhcpOption>> GetOptionsAsync(DhcpMessage request, IPAddress serverIdentifierAddress, string reservedLeaseHostName, DnsServer dnsServer)
         {
             List<DhcpOption> options = new List<DhcpOption>();
 
@@ -740,7 +1140,7 @@ namespace DnsServerCore.Dhcp
                     break;
             }
 
-            if (request.ParameterRequestList == null)
+            if (request.ParameterRequestList is null)
             {
                 options.Add(new SubnetMaskOption(_subnetMask));
                 options.Add(new BroadcastAddressOption(_broadcastAddress));
@@ -750,22 +1150,25 @@ namespace DnsServerCore.Dhcp
                     options.Add(new DomainNameOption(_domainName));
 
                     if (request.ClientFullyQualifiedDomainName != null)
-                        options.Add(GetClientFullyQualifiedDomainNameOption(request));
+                        options.Add(GetClientFullyQualifiedDomainNameOption(request, reservedLeaseHostName));
                 }
 
-                if (_routerAddress != null)
+                if (_domainSearchList is not null)
+                    options.Add(new DomainSearchOption(_domainSearchList));
+
+                if (_routerAddress is not null)
                     options.Add(new RouterOption(new IPAddress[] { _routerAddress }));
 
-                if (_dnsServers != null)
+                if (_dnsServers is not null)
                     options.Add(new DomainNameServerOption(_dnsServers));
 
-                if (_winsServers != null)
+                if (_winsServers is not null)
                     options.Add(new NetBiosNameServerOption(_winsServers));
 
-                if (_ntpServers != null)
-                    options.Add(new NetworkTimeProtocolServersOption(_ntpServers));
+                if ((_ntpServers is not null) || (_ntpServerDomainNames is not null))
+                    options.Add(await GetNetworkTimeProtocolServersOptionAsync(dnsServer));
 
-                if (_staticRoutes != null)
+                if (_staticRoutes is not null)
                     options.Add(new ClasslessStaticRouteOption(_staticRoutes));
             }
             else
@@ -779,55 +1182,92 @@ namespace DnsServerCore.Dhcp
                             options.Add(new BroadcastAddressOption(_broadcastAddress));
                             break;
 
+                        case DhcpOptionCode.HostName:
+                            if (!string.IsNullOrWhiteSpace(reservedLeaseHostName))
+                                options.Add(new HostNameOption(reservedLeaseHostName));
+
+                            break;
+
                         case DhcpOptionCode.DomainName:
                             if (!string.IsNullOrEmpty(_domainName))
                             {
                                 options.Add(new DomainNameOption(_domainName));
 
                                 if (request.ClientFullyQualifiedDomainName != null)
-                                    options.Add(GetClientFullyQualifiedDomainNameOption(request));
+                                    options.Add(GetClientFullyQualifiedDomainNameOption(request, reservedLeaseHostName));
                             }
 
                             break;
 
+                        case DhcpOptionCode.DomainSearch:
+                            if (_domainSearchList is not null)
+                                options.Add(new DomainSearchOption(_domainSearchList));
+
+                            break;
+
                         case DhcpOptionCode.Router:
-                            if (_routerAddress != null)
+                            if (_routerAddress is not null)
                                 options.Add(new RouterOption(new IPAddress[] { _routerAddress }));
 
                             break;
 
                         case DhcpOptionCode.DomainNameServer:
-                            if (_dnsServers != null)
+                            if (_dnsServers is not null)
                                 options.Add(new DomainNameServerOption(_dnsServers));
 
                             break;
 
                         case DhcpOptionCode.NetBiosOverTcpIpNameServer:
-                            if (_winsServers != null)
+                            if (_winsServers is not null)
                                 options.Add(new NetBiosNameServerOption(_winsServers));
 
                             break;
 
                         case DhcpOptionCode.NetworkTimeProtocolServers:
-                            if (_ntpServers != null)
-                                options.Add(new NetworkTimeProtocolServersOption(_ntpServers));
+                            if ((_ntpServers is not null) || (_ntpServerDomainNames is not null))
+                                options.Add(await GetNetworkTimeProtocolServersOptionAsync(dnsServer));
 
                             break;
 
                         case DhcpOptionCode.ClasslessStaticRoute:
-                            if (_staticRoutes != null)
+                            if (_staticRoutes is not null)
                                 options.Add(new ClasslessStaticRouteOption(_staticRoutes));
+
+                            break;
+
+                        case DhcpOptionCode.CAPWAPAccessControllerAddresses:
+                            if (_capwapAcIpAddresses is not null)
+                                options.Add(new CAPWAPAccessControllerOption(_capwapAcIpAddresses));
+
+                            break;
+
+                        case DhcpOptionCode.TftpServerAddress:
+                            if (_tftpServerAddreses is not null)
+                                options.Add(new TftpServerAddressOption(_tftpServerAddreses));
+
+                            break;
+
+                        default:
+                            if (_genericOptions is not null)
+                            {
+                                foreach (DhcpOption genericOption in _genericOptions)
+                                {
+                                    if (optionCode == genericOption.Code)
+                                    {
+                                        options.Add(genericOption);
+                                        break;
+                                    }
+                                }
+                            }
 
                             break;
                     }
                 }
             }
 
-            if ((_vendorInfo != null) && (request.VendorClassIdentifier != null))
+            if ((_vendorInfo is not null) && (request.VendorClassIdentifier is not null))
             {
-                VendorSpecificInformationOption vendorSpecificInformationOption;
-
-                if (_vendorInfo.TryGetValue(request.VendorClassIdentifier.Identifier, out vendorSpecificInformationOption) || _vendorInfo.TryGetValue("", out vendorSpecificInformationOption))
+                if (_vendorInfo.TryGetValue(request.VendorClassIdentifier.Identifier, out VendorSpecificInformationOption vendorSpecificInformationOption) || _vendorInfo.TryGetValue("", out vendorSpecificInformationOption))
                 {
                     options.Add(new VendorClassIdentifierOption(request.VendorClassIdentifier.Identifier));
                     options.Add(vendorSpecificInformationOption);
@@ -838,7 +1278,7 @@ namespace DnsServerCore.Dhcp
 
                     foreach (KeyValuePair<string, VendorSpecificInformationOption> entry in _vendorInfo)
                     {
-                        if (entry.Key.StartsWith(match))
+                        if (entry.Key.StartsWith(match, StringComparison.Ordinal))
                         {
                             int i = entry.Key.IndexOf(')', match.Length);
                             if (i < match.Length)
@@ -855,6 +1295,9 @@ namespace DnsServerCore.Dhcp
                             if (!int.TryParse(parts[1], out int length))
                                 continue;
 
+                            if ((startIndex + length) > request.VendorClassIdentifier.Identifier.Length)
+                                continue;
+
                             int j = entry.Key.IndexOf("==", i);
                             if (j < i)
                                 continue;
@@ -863,7 +1306,7 @@ namespace DnsServerCore.Dhcp
                             value = value.Trim();
                             value = value.Trim('"');
 
-                            if (request.VendorClassIdentifier.Identifier.Substring(startIndex, length).Equals(value))
+                            if (request.VendorClassIdentifier.Identifier.Substring(startIndex, length).Equals(value, StringComparison.Ordinal))
                             {
                                 options.Add(new VendorClassIdentifierOption(value));
                                 options.Add(entry.Value);
@@ -879,6 +1322,39 @@ namespace DnsServerCore.Dhcp
             return options;
         }
 
+        private async Task<NetworkTimeProtocolServersOption> GetNetworkTimeProtocolServersOptionAsync(DnsServer dnsServer)
+        {
+            if (_ntpServerDomainNames is not null)
+            {
+                Task<DnsDatagram>[] tasks = new Task<DnsDatagram>[_ntpServerDomainNames.Count];
+                int i = 0;
+
+                foreach (string ntpServerDomainName in _ntpServerDomainNames)
+                    tasks[i++] = dnsServer.DirectQueryAsync(new DnsQuestionRecord(ntpServerDomainName, DnsResourceRecordType.A, DnsClass.IN), 1000);
+
+                List<IPAddress> ntpServers = new List<IPAddress>(_ntpServerDomainNames.Count + (_ntpServers is null ? 0 : _ntpServers.Count));
+
+                if (_ntpServers is not null)
+                    ntpServers.AddRange(_ntpServers);
+
+                foreach (Task<DnsDatagram> task in tasks)
+                {
+                    try
+                    {
+                        ntpServers.AddRange(DnsClient.ParseResponseA(await task));
+                    }
+                    catch
+                    { }
+                }
+
+                return new NetworkTimeProtocolServersOption(ntpServers);
+            }
+            else
+            {
+                return new NetworkTimeProtocolServersOption(_ntpServers);
+            }
+        }
+
         internal void CommitLease(Lease lease)
         {
             lease.ExtendLease(GetLeaseTime());
@@ -886,12 +1362,16 @@ namespace DnsServerCore.Dhcp
             _leases[lease.ClientIdentifier] = lease;
             _offers.TryRemove(lease.ClientIdentifier, out _);
 
+            _dhcpServer.AddDnsEntries(this, lease);
+
             _lastModified = DateTime.UtcNow;
         }
 
         internal void ReleaseLease(Lease lease)
         {
             _leases.TryRemove(lease.ClientIdentifier, out _);
+
+            _dhcpServer.RemoveDnsEntries(this, lease);
 
             _lastModified = DateTime.UtcNow;
         }
@@ -909,7 +1389,6 @@ namespace DnsServerCore.Dhcp
 
         internal void RemoveExpiredOffers()
         {
-            List<ClientIdentifierOption> expiredOffers = new List<ClientIdentifierOption>();
             DateTime utcNow = DateTime.UtcNow;
 
             foreach (KeyValuePair<ClientIdentifierOption, Lease> offer in _offers)
@@ -917,17 +1396,14 @@ namespace DnsServerCore.Dhcp
                 if (utcNow > offer.Value.LeaseObtained.AddSeconds(OFFER_EXPIRY_SECONDS))
                 {
                     //offer expired
-                    expiredOffers.Add(offer.Key);
+                    _offers.TryRemove(offer.Key, out _);
                 }
             }
-
-            foreach (ClientIdentifierOption expiredOffer in expiredOffers)
-                _offers.TryRemove(expiredOffer, out _);
         }
 
-        internal List<Lease> RemoveExpiredLeases()
+        internal int RemoveExpiredLeases()
         {
-            List<ClientIdentifierOption> expiredLeaseKeys = new List<ClientIdentifierOption>();
+            int expiredLeases = 0;
             DateTime utcNow = DateTime.UtcNow;
 
             foreach (KeyValuePair<ClientIdentifierOption, Lease> lease in _leases)
@@ -935,20 +1411,16 @@ namespace DnsServerCore.Dhcp
                 if (utcNow > lease.Value.LeaseExpires)
                 {
                     //lease expired
-                    expiredLeaseKeys.Add(lease.Key);
+                    if (_leases.TryRemove(lease.Key, out Lease expiredLease))
+                    {
+                        expiredLeases++;
+                        _dhcpServer.RemoveDnsEntries(this, expiredLease);
+                    }
                 }
             }
 
-            List<Lease> expiredLeases = new List<Lease>();
-
-            foreach (ClientIdentifierOption expiredLeaseKey in expiredLeaseKeys)
-            {
-                if (_leases.TryRemove(expiredLeaseKey, out Lease expiredLease))
-                    expiredLeases.Add(expiredLease);
-            }
-
-            if (expiredLeaseKeys.Count > 0)
-                _lastModified = DateTime.UtcNow;
+            if (expiredLeases > 0)
+                _lastModified = utcNow;
 
             return expiredLeases;
         }
@@ -960,13 +1432,13 @@ namespace DnsServerCore.Dhcp
         public void ChangeNetwork(IPAddress startingAddress, IPAddress endingAddress, IPAddress subnetMask)
         {
             if (startingAddress.AddressFamily != AddressFamily.InterNetwork)
-                throw new ArgumentException("Address family not supported.", nameof(startingAddress));
+                throw new ArgumentException("The address must be an IPv4 address: " + startingAddress.ToString(), nameof(startingAddress));
 
             if (endingAddress.AddressFamily != AddressFamily.InterNetwork)
-                throw new ArgumentException("Address family not supported.", nameof(endingAddress));
+                throw new ArgumentException("The address must be an IPv4 address: " + endingAddress.ToString(), nameof(endingAddress));
 
             if (subnetMask.AddressFamily != AddressFamily.InterNetwork)
-                throw new ArgumentException("Address family not supported.", nameof(subnetMask));
+                throw new ArgumentException("The address must be an IPv4 address: " + subnetMask.ToString(), nameof(subnetMask));
 
             uint startingAddressNumber = startingAddress.ConvertIpToNumber();
             uint endingAddressNumber = endingAddress.ConvertIpToNumber();
@@ -989,21 +1461,151 @@ namespace DnsServerCore.Dhcp
             if (broadcastAddressNumber == endingAddressNumber)
                 throw new ArgumentException("Ending address cannot be same as the broadcast address.");
 
-            _networkAddress = IPAddressExtension.ConvertNumberToIp(networkAddressNumber);
-            _broadcastAddress = IPAddressExtension.ConvertNumberToIp(broadcastAddressNumber);
+            _networkAddress = IPAddressExtensions.ConvertNumberToIp(networkAddressNumber);
+            _broadcastAddress = IPAddressExtensions.ConvertNumberToIp(broadcastAddressNumber);
 
-            lock (_lastAddressOfferedLock)
+            _lastAddressOfferedLock.Wait();
+            try
             {
-                _lastAddressOffered = IPAddressExtension.ConvertNumberToIp(startingAddressNumber - 1u);
+                _lastAddressOffered = IPAddressExtensions.ConvertNumberToIp(startingAddressNumber - 1u);
+            }
+            finally
+            {
+                _lastAddressOfferedLock.Release();
             }
         }
 
-        public void WriteTo(BinaryWriter bW)
+        public bool TryAddReservedLease(Lease reservedLease)
         {
-            bW.Write(Encoding.ASCII.GetBytes("SC"));
-            bW.Write((byte)4); //version
+            if (_reservedLeases.TryAdd(reservedLease.ClientIdentifier, reservedLease))
+            {
+                _dhcpServer.AddDnsEntries(this, reservedLease);
 
-            bW.WriteShortString(_name);
+                return true;
+            }
+
+            return false;
+        }
+
+        public bool TryRemoveReservedLease(string hardwareAddress)
+        {
+            byte[] hardwareAddressBytes = Lease.ParseHardwareAddress(hardwareAddress);
+            ClientIdentifierOption reservedLeaseClientIdentifier = new ClientIdentifierOption((byte)DhcpMessageHardwareAddressType.Ethernet, hardwareAddressBytes);
+
+            if (_reservedLeases.TryRemove(reservedLeaseClientIdentifier, out Lease removedLease))
+            {
+                _dhcpServer.RemoveDnsEntries(this, removedLease, true);
+
+                return true;
+            }
+
+            return false;
+        }
+
+        public Lease RemoveLease(string hardwareAddress)
+        {
+            byte[] hardwareAddressBytes = Lease.ParseHardwareAddress(hardwareAddress);
+
+            foreach (KeyValuePair<ClientIdentifierOption, Lease> entry in _leases)
+            {
+                if (entry.Value.HardwareAddress.SequenceEqual(hardwareAddressBytes))
+                    return RemoveLease(entry.Key);
+            }
+
+            throw new DhcpServerException("No lease was found for hardware address: " + hardwareAddress);
+        }
+
+        public Lease RemoveLease(ClientIdentifierOption clientIdentifier)
+        {
+            if (!_leases.TryRemove(clientIdentifier, out Lease removedLease))
+                throw new DhcpServerException("No lease was found for client identifier: " + clientIdentifier.ToString());
+
+            if (removedLease.Type == LeaseType.Reserved)
+            {
+                //remove reserved lease
+                ClientIdentifierOption reservedLeaseClientIdentifier = new ClientIdentifierOption((byte)DhcpMessageHardwareAddressType.Ethernet, removedLease.HardwareAddress);
+                if (_reservedLeases.TryGetValue(reservedLeaseClientIdentifier, out Lease existingReservedLease))
+                {
+                    //remove reserved lease only if the IP addresses match
+                    if (existingReservedLease.Address.Equals(removedLease.Address))
+                    {
+                        if (_reservedLeases.TryRemove(reservedLeaseClientIdentifier, out Lease removedExistingLease))
+                        {
+                            _dhcpServer.RemoveDnsEntries(this, removedLease, true); //remove DNS entries for allocated lease
+                            _dhcpServer.RemoveDnsEntries(this, removedExistingLease, true); //remove DNS entries for reserved lease hostname, if any
+                        }
+                    }
+                }
+            }
+            else
+            {
+                //remove DNS entries if any
+                _dhcpServer.RemoveDnsEntries(this, removedLease);
+            }
+
+            return removedLease;
+        }
+
+        public void ConvertToReservedLease(string hardwareAddress)
+        {
+            byte[] hardwareAddressBytes = Lease.ParseHardwareAddress(hardwareAddress);
+
+            foreach (KeyValuePair<ClientIdentifierOption, Lease> entry in _leases)
+            {
+                Lease lease = entry.Value;
+
+                if ((lease.Type == LeaseType.Dynamic) && lease.HardwareAddress.SequenceEqual(hardwareAddressBytes))
+                {
+                    ConvertToReservedLease(lease);
+                    return;
+                }
+            }
+
+            throw new DhcpServerException("No dynamic lease was found for hardware address: " + hardwareAddress);
+        }
+
+        public void ConvertToReservedLease(ClientIdentifierOption clientIdentifier)
+        {
+            if (!_leases.TryGetValue(clientIdentifier, out Lease lease) || (lease.Type != LeaseType.Dynamic))
+                throw new DhcpServerException("No dynamic lease was found for client identifier: " + clientIdentifier.ToString());
+
+            ConvertToReservedLease(lease);
+        }
+
+        public void ConvertToDynamicLease(string hardwareAddress)
+        {
+            byte[] hardwareAddressBytes = Lease.ParseHardwareAddress(hardwareAddress);
+
+            foreach (KeyValuePair<ClientIdentifierOption, Lease> entry in _leases)
+            {
+                Lease lease = entry.Value;
+
+                if ((lease.Type == LeaseType.Reserved) && lease.HardwareAddress.SequenceEqual(hardwareAddressBytes))
+                {
+                    ConvertToDynamicLease(lease);
+                    return;
+                }
+            }
+
+            throw new DhcpServerException("No reserved lease was found for hardware address: " + hardwareAddress);
+        }
+
+        public void ConvertToDynamicLease(ClientIdentifierOption clientIdentifier)
+        {
+            if (!_leases.TryGetValue(clientIdentifier, out Lease lease) || (lease.Type != LeaseType.Reserved))
+                throw new DhcpServerException("No reserved lease was found for client identifier: " + clientIdentifier.ToString());
+
+            ConvertToDynamicLease(lease);
+        }
+
+        public void WriteTo(Stream s)
+        {
+            BinaryWriter bW = new BinaryWriter(s);
+
+            bW.Write(Encoding.ASCII.GetBytes("SC"));
+            bW.Write((byte)10); //version
+
+            s.WriteShortString(_name);
             bW.Write(_enabled);
             _startingAddress.WriteTo(bW);
             _endingAddress.WriteTo(bW);
@@ -1013,14 +1615,32 @@ namespace DnsServerCore.Dhcp
             bW.Write(_leaseTimeMinutes);
             bW.Write(_offerDelayTime);
 
+            bW.Write(_pingCheckEnabled);
+            bW.Write(_pingCheckTimeout);
+            bW.Write(_pingCheckRetries);
+
             if (string.IsNullOrWhiteSpace(_domainName))
                 bW.Write((byte)0);
             else
-                bW.WriteShortString(_domainName);
+                s.WriteShortString(_domainName);
 
+            if (_domainSearchList is null)
+            {
+                bW.Write((byte)0);
+            }
+            else
+            {
+                bW.Write(Convert.ToByte(_domainSearchList.Count));
+
+                foreach (string domainSearchString in _domainSearchList)
+                    s.WriteShortString(domainSearchString);
+            }
+
+            bW.Write(_dnsUpdates);
+            bW.Write(_dnsOverwriteForDynamicLease);
             bW.Write(_dnsTtl);
 
-            if (_serverAddress == null)
+            if (_serverAddress is null)
                 IPAddress.Any.WriteTo(bW);
             else
                 _serverAddress.WriteTo(bW);
@@ -1028,14 +1648,14 @@ namespace DnsServerCore.Dhcp
             if (string.IsNullOrEmpty(_serverHostName))
                 bW.Write((byte)0);
             else
-                bW.WriteShortString(_serverHostName);
+                s.WriteShortString(_serverHostName);
 
             if (string.IsNullOrEmpty(_bootFileName))
                 bW.Write((byte)0);
             else
-                bW.WriteShortString(_bootFileName);
+                s.WriteShortString(_bootFileName);
 
-            if (_routerAddress == null)
+            if (_routerAddress is null)
                 IPAddress.Any.WriteTo(bW);
             else
                 _routerAddress.WriteTo(bW);
@@ -1044,7 +1664,7 @@ namespace DnsServerCore.Dhcp
             {
                 bW.Write((byte)255);
             }
-            else if (_dnsServers == null)
+            else if (_dnsServers is null)
             {
                 bW.Write((byte)0);
             }
@@ -1056,7 +1676,7 @@ namespace DnsServerCore.Dhcp
                     dnsServer.WriteTo(bW);
             }
 
-            if (_winsServers == null)
+            if (_winsServers is null)
             {
                 bW.Write((byte)0);
             }
@@ -1068,7 +1688,7 @@ namespace DnsServerCore.Dhcp
                     winsServer.WriteTo(bW);
             }
 
-            if (_ntpServers == null)
+            if (_ntpServers is null)
             {
                 bW.Write((byte)0);
             }
@@ -1080,7 +1700,19 @@ namespace DnsServerCore.Dhcp
                     ntpServer.WriteTo(bW);
             }
 
-            if (_staticRoutes == null)
+            if (_ntpServerDomainNames is null)
+            {
+                bW.Write((byte)0);
+            }
+            else
+            {
+                bW.Write(Convert.ToByte(_ntpServerDomainNames.Count));
+
+                foreach (string ntpServerDomainName in _ntpServerDomainNames)
+                    s.WriteShortString(ntpServerDomainName);
+            }
+
+            if (_staticRoutes is null)
             {
                 bW.Write((byte)0);
             }
@@ -1092,7 +1724,7 @@ namespace DnsServerCore.Dhcp
                     route.WriteTo(bW.BaseStream);
             }
 
-            if (_vendorInfo == null)
+            if (_vendorInfo is null)
             {
                 bW.Write((byte)0);
             }
@@ -1102,12 +1734,52 @@ namespace DnsServerCore.Dhcp
 
                 foreach (KeyValuePair<string, VendorSpecificInformationOption> entry in _vendorInfo)
                 {
-                    bW.WriteShortString(entry.Key);
+                    s.WriteShortString(entry.Key);
                     bW.WriteBuffer(entry.Value.Information);
                 }
             }
 
-            if (_exclusions == null)
+            if (_capwapAcIpAddresses is null)
+            {
+                bW.Write((byte)0);
+            }
+            else
+            {
+                bW.Write(Convert.ToByte(_capwapAcIpAddresses.Count));
+
+                foreach (IPAddress capwapAcIpAddress in _capwapAcIpAddresses)
+                    capwapAcIpAddress.WriteTo(bW);
+            }
+
+            if (_tftpServerAddreses is null)
+            {
+                bW.Write((byte)0);
+            }
+            else
+            {
+                bW.Write(Convert.ToByte(_tftpServerAddreses.Count));
+
+                foreach (IPAddress tftpServerAddress in _tftpServerAddreses)
+                    tftpServerAddress.WriteTo(bW);
+            }
+
+            if (_genericOptions is null)
+            {
+                bW.Write((byte)0);
+            }
+            else
+            {
+                bW.Write(Convert.ToByte(_genericOptions.Count));
+
+                foreach (DhcpOption genericOption in _genericOptions)
+                {
+                    bW.Write((byte)genericOption.Code);
+                    bW.Write(Convert.ToInt16(genericOption.RawValue.Length));
+                    bW.Write(genericOption.RawValue);
+                }
+            }
+
+            if (_exclusions is null)
             {
                 bW.Write((byte)0);
             }
@@ -1124,10 +1796,12 @@ namespace DnsServerCore.Dhcp
 
             bW.Write(_reservedLeases.Count);
 
-            foreach (Lease reservedLease in _reservedLeases.Values)
-                reservedLease.WriteTo(bW);
+            foreach (KeyValuePair<ClientIdentifierOption, Lease> reservedLease in _reservedLeases)
+                reservedLease.Value.WriteTo(bW);
 
             bW.Write(_allowOnlyReservedLeases);
+            bW.Write(_blockLocallyAdministeredMacAddresses);
+            bW.Write(_ignoreClientIdentifierOption);
 
             {
                 bW.Write(_leases.Count);
@@ -1164,11 +1838,7 @@ namespace DnsServerCore.Dhcp
 
         public override int GetHashCode()
         {
-            var hashCode = 206027136;
-            hashCode = hashCode * -1521134295 + _startingAddress.GetHashCode();
-            hashCode = hashCode * -1521134295 + _endingAddress.GetHashCode();
-            hashCode = hashCode * -1521134295 + _subnetMask.GetHashCode();
-            return hashCode;
+            return HashCode.Combine(_startingAddress, _endingAddress, _subnetMask);
         }
 
         public override string ToString()
@@ -1188,7 +1858,11 @@ namespace DnsServerCore.Dhcp
         public string Name
         {
             get { return _name; }
-            set { _name = value; }
+            set
+            {
+                ValidateScopeName(value);
+                _name = value;
+            }
         }
 
         public bool Enabled
@@ -1209,7 +1883,7 @@ namespace DnsServerCore.Dhcp
             set
             {
                 if (value > 999)
-                    throw new ArgumentOutOfRangeException("Lease time in days must be between 0 to 999.");
+                    throw new ArgumentOutOfRangeException(nameof(LeaseTimeDays), "Lease time in days must be between 0 to 999.");
 
                 _leaseTimeDays = value;
             }
@@ -1221,7 +1895,7 @@ namespace DnsServerCore.Dhcp
             set
             {
                 if (value > 23)
-                    throw new ArgumentOutOfRangeException("Lease time in hours must be between 0 to 23.");
+                    throw new ArgumentOutOfRangeException(nameof(LeaseTimeHours), "Lease time in hours must be between 0 to 23.");
 
                 _leaseTimeHours = value;
             }
@@ -1233,7 +1907,7 @@ namespace DnsServerCore.Dhcp
             set
             {
                 if (value > 59)
-                    throw new ArgumentOutOfRangeException("Lease time in minutes must be between 0 to 59.");
+                    throw new ArgumentOutOfRangeException(nameof(LeaseTimeMinutes), "Lease time in minutes must be between 0 to 59.");
 
                 _leaseTimeMinutes = value;
             }
@@ -1243,6 +1917,24 @@ namespace DnsServerCore.Dhcp
         {
             get { return _offerDelayTime; }
             set { _offerDelayTime = value; }
+        }
+
+        public bool PingCheckEnabled
+        {
+            get { return _pingCheckEnabled; }
+            set { _pingCheckEnabled = value; }
+        }
+
+        public ushort PingCheckTimeout
+        {
+            get { return _pingCheckTimeout; }
+            set { _pingCheckTimeout = value; }
+        }
+
+        public byte PingCheckRetries
+        {
+            get { return _pingCheckRetries; }
+            set { _pingCheckRetries = value; }
         }
 
         public string DomainName
@@ -1257,6 +1949,33 @@ namespace DnsServerCore.Dhcp
             }
         }
 
+        public IReadOnlyCollection<string> DomainSearchList
+        {
+            get { return _domainSearchList; }
+            set
+            {
+                if (value is not null)
+                {
+                    foreach (string domainSearchString in value)
+                        DnsClient.IsDomainNameValid(domainSearchString, true);
+                }
+
+                _domainSearchList = value;
+            }
+        }
+
+        public bool DnsUpdates
+        {
+            get { return _dnsUpdates; }
+            set { _dnsUpdates = value; }
+        }
+
+        public bool DnsOverwriteForDynamicLease
+        {
+            get { return _dnsOverwriteForDynamicLease; }
+            set { _dnsOverwriteForDynamicLease = value; }
+        }
+
         public uint DnsTtl
         {
             get { return _dnsTtl; }
@@ -1266,7 +1985,11 @@ namespace DnsServerCore.Dhcp
         public IPAddress ServerAddress
         {
             get { return _serverAddress; }
-            set { _serverAddress = value; }
+            set
+            {
+                ValidateIpv4(value, nameof(ServerAddress));
+                _serverAddress = value;
+            }
         }
 
         public string ServerHostName
@@ -1296,7 +2019,11 @@ namespace DnsServerCore.Dhcp
         public IPAddress RouterAddress
         {
             get { return _routerAddress; }
-            set { _routerAddress = value; }
+            set
+            {
+                ValidateIpv4(value, nameof(RouterAddress));
+                _routerAddress = value;
+            }
         }
 
         public bool UseThisDnsServer
@@ -1311,11 +2038,12 @@ namespace DnsServerCore.Dhcp
             }
         }
 
-        public ICollection<IPAddress> DnsServers
+        public IReadOnlyCollection<IPAddress> DnsServers
         {
             get { return _dnsServers; }
             set
             {
+                ValidateIpv4(value, nameof(DnsServers));
                 _dnsServers = value;
 
                 if ((_dnsServers != null) && _dnsServers.Count > 0)
@@ -1323,19 +2051,42 @@ namespace DnsServerCore.Dhcp
             }
         }
 
-        public ICollection<IPAddress> WinsServers
+        public IReadOnlyCollection<IPAddress> WinsServers
         {
             get { return _winsServers; }
-            set { _winsServers = value; }
+            set
+            {
+                ValidateIpv4(value, nameof(WinsServers));
+                _winsServers = value;
+            }
         }
 
-        public ICollection<IPAddress> NtpServers
+        public IReadOnlyCollection<IPAddress> NtpServers
         {
             get { return _ntpServers; }
-            set { _ntpServers = value; }
+            set
+            {
+                ValidateIpv4(value, nameof(NtpServers));
+                _ntpServers = value;
+            }
         }
 
-        public ICollection<ClasslessStaticRouteOption.Route> StaticRoutes
+        public IReadOnlyCollection<string> NtpServerDomainNames
+        {
+            get { return _ntpServerDomainNames; }
+            set
+            {
+                if (value is not null)
+                {
+                    foreach (string ntpServerDomainName in value)
+                        DnsClient.IsDomainNameValid(ntpServerDomainName, true);
+                }
+
+                _ntpServerDomainNames = value;
+            }
+        }
+
+        public IReadOnlyCollection<ClasslessStaticRouteOption.Route> StaticRoutes
         {
             get { return _staticRoutes; }
             set { _staticRoutes = value; }
@@ -1347,12 +2098,38 @@ namespace DnsServerCore.Dhcp
             set { _vendorInfo = value; }
         }
 
-        public ICollection<Exclusion> Exclusions
+        public IReadOnlyCollection<IPAddress> CAPWAPAcIpAddresses
+        {
+            get { return _capwapAcIpAddresses; }
+            set
+            {
+                ValidateIpv4(value, nameof(CAPWAPAcIpAddresses));
+                _capwapAcIpAddresses = value;
+            }
+        }
+
+        public IReadOnlyCollection<IPAddress> TftpServerAddresses
+        {
+            get { return _tftpServerAddreses; }
+            set
+            {
+                ValidateIpv4(value, nameof(TftpServerAddresses));
+                _tftpServerAddreses = value;
+            }
+        }
+
+        public IReadOnlyCollection<DhcpOption> GenericOptions
+        {
+            get { return _genericOptions; }
+            set { _genericOptions = value; }
+        }
+
+        public IReadOnlyCollection<Exclusion> Exclusions
         {
             get { return _exclusions; }
             set
             {
-                if (value == null)
+                if (value is null)
                 {
                     _exclusions = null;
                 }
@@ -1361,10 +2138,10 @@ namespace DnsServerCore.Dhcp
                     foreach (Exclusion exclusion in value)
                     {
                         if (!IsAddressInRange(exclusion.StartingAddress))
-                            throw new ArgumentOutOfRangeException("Exclusion starting address must be in scope range.");
+                            throw new ArgumentOutOfRangeException(nameof(Exclusions), "Exclusion starting address must be in scope range.");
 
                         if (!IsAddressInRange(exclusion.EndingAddress))
-                            throw new ArgumentOutOfRangeException("Exclusion ending address must be in scope range.");
+                            throw new ArgumentOutOfRangeException(nameof(Exclusions), "Exclusion ending address must be in scope range.");
                     }
 
                     _exclusions = value;
@@ -1372,18 +2149,26 @@ namespace DnsServerCore.Dhcp
             }
         }
 
-        public ICollection<Lease> ReservedLeases
+        public IReadOnlyCollection<Lease> ReservedLeases
         {
             get
             {
-                List<Lease> leases = new List<Lease>(_reservedLeases.Values);
+                List<Lease> leases = new List<Lease>(_reservedLeases.Count);
+
+                foreach (KeyValuePair<ClientIdentifierOption, Lease> entry in _reservedLeases)
+                    leases.Add(entry.Value);
+
                 leases.Sort();
                 return leases;
             }
             set
             {
-                if (value == null)
+                if ((value is null) || (value.Count == 0))
                 {
+                    //remove all DNS entries
+                    foreach (KeyValuePair<ClientIdentifierOption, Lease> entry in _reservedLeases)
+                        _dhcpServer.RemoveDnsEntries(this, entry.Value, true);
+
                     _reservedLeases.Clear();
                 }
                 else
@@ -1391,13 +2176,35 @@ namespace DnsServerCore.Dhcp
                     foreach (Lease reservedLease in value)
                     {
                         if (!IsAddressInRange(reservedLease.Address))
-                            throw new ArgumentOutOfRangeException("Reserved address must be in scope range.");
+                            throw new ArgumentOutOfRangeException(nameof(ReservedLeases), "Reserved address must be in scope range.");
+                    }
+
+                    //remove DNS entries for reserved leases being removed or has updated domain name
+                    foreach (KeyValuePair<ClientIdentifierOption, Lease> entry in _reservedLeases)
+                    {
+                        Lease existingReservedLease = entry.Value;
+                        bool domainNameMatches = false;
+
+                        foreach (Lease reservedLease in value)
+                        {
+                            if (existingReservedLease.ClientIdentifier.Equals(reservedLease.ClientIdentifier))
+                            {
+                                domainNameMatches = (existingReservedLease.HostName is null) || existingReservedLease.HostName.Equals(reservedLease.HostName, StringComparison.Ordinal);
+                                break;
+                            }
+                        }
+
+                        if (!domainNameMatches)
+                            _dhcpServer.RemoveDnsEntries(this, existingReservedLease, true); //existing reserved lease is being removed or domain name updated; remove DNS entries for it
                     }
 
                     _reservedLeases.Clear();
 
                     foreach (Lease reservedLease in value)
-                        _reservedLeases.TryAdd(reservedLease.ClientIdentifier, reservedLease);
+                    {
+                        if (_reservedLeases.TryAdd(reservedLease.ClientIdentifier, reservedLease))
+                            _dhcpServer.AddDnsEntries(this, reservedLease); //add DNS entries for new reserved lease
+                    }
                 }
             }
         }
@@ -1408,8 +2215,20 @@ namespace DnsServerCore.Dhcp
             set { _allowOnlyReservedLeases = value; }
         }
 
-        public ICollection<Lease> Leases
-        { get { return _leases.Values; } }
+        public bool BlockLocallyAdministeredMacAddresses
+        {
+            get { return _blockLocallyAdministeredMacAddresses; }
+            set { _blockLocallyAdministeredMacAddresses = value; }
+        }
+
+        public bool IgnoreClientIdentifierOption
+        {
+            get { return _ignoreClientIdentifierOption; }
+            set { _ignoreClientIdentifierOption = value; }
+        }
+
+        public IReadOnlyDictionary<ClientIdentifierOption, Lease> Leases
+        { get { return _leases; } }
 
         public IPAddress NetworkAddress
         { get { return _networkAddress; } }
@@ -1427,5 +2246,20 @@ namespace DnsServerCore.Dhcp
         { get { return _lastModified; } }
 
         #endregion
+
+        class AddressStatus
+        {
+            public static readonly AddressStatus TRUE = new AddressStatus(true, null);
+            public static readonly AddressStatus FALSE = new AddressStatus(false, null);
+
+            public readonly bool IsAddressAvailable;
+            public readonly IPAddress NewAddress;
+
+            public AddressStatus(bool isAddressAvailable, IPAddress newAddress)
+            {
+                IsAddressAvailable = isAddressAvailable;
+                NewAddress = newAddress;
+            }
+        }
     }
 }
